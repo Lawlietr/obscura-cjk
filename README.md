@@ -26,7 +26,7 @@ unchanged and adds CJK font rendering.
 
 - **Embedded CJK fallback fonts.** A `cjk` cargo feature embeds Noto Sans CJK
   SC/TC (Regular, SIL OFL 1.1) in the binary, so Chinese and Japanese text
-  renders without host fonts or page webfonts. On in the `-cjk` release
+  renders without host fonts or page webfonts. Shipped in the `-cjk` release
   archives and the Docker image.
 - **Runtime font directory.** A global `--fonts <PATH>` flag and the
   `OBSCURA_FONTS_DIR` environment variable load extra font files at runtime,

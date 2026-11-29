@@ -2175,7 +2175,6 @@ mod ssrf_tests {
         script_fetch_dest, script_fetch_mode, script_fetch_site, validate_url,
         CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCredentials,
         RequestMode, ResourceRequest, ResourceType, Response, SsrfGuardResolver,
-};
     };
     use crate::cookies::CookieJar;
     use reqwest::dns::{Name, Resolve};
