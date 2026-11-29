@@ -21,7 +21,7 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_errors', '__obscura_init', '__obscura_hide_list',
     '__obscura_objects', '__obscura_oid', '__obscura_ua',
     '__obscura_platform', '__obscura_ua_platform', '__obscura_ua_platform_version',
-    '__obscura_stealth', '__obscura_markTrusted', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
+    '__obscura_stealth', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
@@ -30,6 +30,7 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
     '__obscura_frameObjects', '__obscura_frameElements', '__obscura_deliverMessage',
     '__obscura_liveFrameIds', '__obscura_forgetFrame',
+    '__obscuraHistory',
     '__obscura_registerLinkedStylesheet', '__obscura_activateLabel',
     '__obscura_isDisabled', '__obscura_labeledControl', '__obscura_interactiveHost',
     '__obscura_inputChecked', '__obscura_setInputChecked',
@@ -142,7 +143,7 @@ globalThis.removeEventListener = function(type, fn, options) {
   _eventTargetRemove(globalThis, type, fn, options);
 };
 globalThis.dispatchEvent = function(event) {
-  return _eventTargetDispatch(globalThis, event);
+  return _eventTargetDispatch(globalThis, event, true);
 };
 
 let _domMutationEpoch = 0;
@@ -164,6 +165,7 @@ const _DOM_TREE_MUTATION_COMMANDS = new Set([
 // makes `iframe.contentDocument.title` read the frame's document rather than
 // the caller's. Set by __obscura_init; 0 is the page.
 let _realmFrameId = 0;
+let _realmContextId = 0;
 
 const _dom = (cmd, a1, a2) => {
   let result = __obscuraCore.ops.op_dom(cmd, String(a1 ?? ""), String(a2 ?? ""), _realmFrameId);
@@ -392,7 +394,7 @@ function _decodeDataScriptUrl(url) {
 // native per-document state so it survives wrapper churn, fragment parsing,
 // moves, and cloneNode().
 globalThis.__markParserScripts = function(nids) {
-  for (const nid of nids || []) __obscuraCore.ops.op_script_mark_started(+nid);
+  for (const nid of nids || []) __obscuraCore.ops.op_script_mark_started(+nid, _realmFrameId);
 };
 async function __fetchDynClassicScript(task) {
   let body;
@@ -423,6 +425,9 @@ function __startDynClassicFetch(task) {
     error => ({ error }),
   );
 }
+function _executeClassicScript(source) {
+  __obscuraCore.ops.op_execute_classic_script(_executeClassicScript, source);
+}
 async function __runDynScriptTask(task) {
   try {
     if (task.isModule) {
@@ -443,23 +448,22 @@ async function __runDynScriptTask(task) {
         // parser script happened to trigger the microtask checkpoint.
         await new Promise(resolve => {
           const execute = () => {
+            const previousNid = globalThis.__currentScriptNid;
             globalThis.__currentScriptNid = task.nid;
-            try { (0, eval)(body); }
+            try { _executeClassicScript(body); }
             catch(e) { console.error('Dynamic script error (' + task.url + '):', e.message); }
-            finally { globalThis.__currentScriptNid = task.prevNid || 0; }
+            finally { globalThis.__currentScriptNid = previousNid || 0; }
             resolve();
           };
           if (_scheduleAfter(0, execute) === undefined) execute();
         });
       }
     }
-    // Fire load via dispatchEvent only: it invokes the element's onload
-    // property handler and any addEventListener('load') listeners, read live
-    // off the element. Calling onload separately would double-fire it.
-    try { task.dispatchEvent(new Event('load')); } catch(e) {}
+    // The internal dispatcher invokes both IDL handlers and registered listeners.
+    try { task.fireEvent('load'); } catch(e) {}
   } catch(e) {
     console.error('Dynamic script fetch error:', e.message);
-    try { task.dispatchEvent(new Event('error')); } catch(ex) {}
+    try { task.fireEvent('error'); } catch(ex) {}
   } finally {
     if (task.delaysLoad) {
       task.delaysLoad = false;
@@ -704,9 +708,9 @@ async function _loadLinkedStylesheet(c) {
       globalThis.__obscura_frameId || 0
     );
     _registerLinkedStylesheet(c, loaded.responseUrl);
-    try { c.dispatchEvent(new Event('load', { bubbles: true })); } catch(e) {}
+    try { _fireResourceEvent(c, 'load'); } catch(e) {}
   } catch(e) {
-    try { c.dispatchEvent(new Event('error', { bubbles: true })); } catch(e) {}
+    try { _fireResourceEvent(c, 'error'); } catch(e) {}
   }
 }
 
@@ -1653,7 +1657,7 @@ class MessagePort {
   }
   dispatchEvent(event) {
     _messagePortStateFor(this);
-    return _eventTargetDispatch(this, event);
+    return _eventTargetDispatch(this, event, true);
   }
   get onmessage() { return _messagePortStateFor(this).onmessage; }
   set onmessage(callback) {
@@ -1960,6 +1964,12 @@ function _shallowCloneNode(node) {
 // framework schedulers work: those targets deliberately have no native node id.
 const _eventTargetListeners = new WeakMap();
 const _eventTargetListenerChanged = new WeakMap();
+function _demoteAuthorEvent(event) {
+  if (event && (event._dispatching || _eventSetHas(__obscuraCore.ops.__obscura_activeEvents, event))) {
+    throw new DOMException("The event is already being dispatched.", "InvalidStateError");
+  }
+  _eventSetDelete(__obscuraCore.ops.__obscura_eventTrust, event);
+}
 function _eventCapture(options) {
   return typeof options === "boolean" ? options : !!(options && options.capture);
 }
@@ -2017,16 +2027,17 @@ function _eventTargetRemove(target, type, callback, options) {
   if (byType.size === 0) _eventTargetListeners.delete(target);
   _eventTargetListenerChanged.get(target)?.();
 }
-function _eventTargetDispatch(target, event) {
+function _eventTargetDispatch(target, event, authorDispatch = false) {
   if (!event || typeof event.type === "undefined") {
     throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
   }
   if (String(event.type) === "") {
     throw new DOMException("The event's type was not specified.", "InvalidStateError");
   }
-  if (event._dispatching) {
+  if (event._dispatching || (authorDispatch && _eventSetHas(__obscuraCore.ops.__obscura_activeEvents, event))) {
     throw new DOMException("The event is already being dispatched.", "InvalidStateError");
   }
+  if (authorDispatch) _eventSetDelete(__obscuraCore.ops.__obscura_eventTrust, event);
   event._dispatching = true;
   event._propagationStopped = false;
   event._immediatePropagationStopped = false;
@@ -2035,7 +2046,7 @@ function _eventTargetDispatch(target, event) {
   event.eventPhase = 2;
   try {
     // Other EventTargets register their IDL handlers in the listener list.
-    const eventHandler = target === globalThis ? target['on' + event.type] : null;
+    const eventHandler = target === globalThis ? _nativeEventHandler(target, 'on' + event.type) : null;
     if (typeof eventHandler === 'function') {
       try {
         const result = eventHandler.call(target, event);
@@ -2107,9 +2118,9 @@ function _domEventInvokeHandlers(target, event, capture, phase) {
   // listener group. Keep their existing position ahead of listeners installed
   // through addEventListener; changing that ordering here would be an unrelated
   // compatibility change.
-  if (!capture && typeof target._resolveInlineHandler === "function") {
+  if (!capture) {
     const handlerName = "on" + event.type;
-    const inlineFn = target[handlerName] || target._resolveInlineHandler(handlerName);
+    const inlineFn = _nativeEventHandler(target, handlerName);
     if (typeof inlineFn === "function") {
       try {
         if (inlineFn.call(target, event) === false) event.preventDefault();
@@ -2140,17 +2151,18 @@ function _domEventInvokeHandlers(target, event, capture, phase) {
 // and left eventPhase at NONE. Delegated framework handlers depend on capture
 // running before target/bubble listeners, so build the path once and dispatch
 // each phase explicitly.
-function _domEventDispatch(target, event) {
+function _domEventDispatch(target, event, authorDispatch = false) {
   if (!event || typeof event.type === "undefined") {
     throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
   }
   if (String(event.type) === "") {
     throw new DOMException("The event's type was not specified.", "InvalidStateError");
   }
-  if (event._dispatching) {
+  if (event._dispatching || (authorDispatch && _eventSetHas(__obscuraCore.ops.__obscura_activeEvents, event))) {
     throw new DOMException("The event is already being dispatched.", "InvalidStateError");
   }
 
+  if (authorDispatch) _eventSetDelete(__obscuraCore.ops.__obscura_eventTrust, event);
   event._dispatching = true;
   event._propagationStopped = false;
   event._immediatePropagationStopped = false;
@@ -2199,6 +2211,14 @@ function _domEventDispatch(target, event) {
   }
 }
 
+function _dispatchDomEvent(target, event, authorDispatch = false) {
+  if (_cache.get(target._nid) !== target) {
+    const dispatch = _documentRealmMember(target, 'dispatchDomEvent');
+    if (dispatch) return dispatch.call(target, event, authorDispatch);
+  }
+  return _domEventDispatch(target, event, authorDispatch);
+}
+
 // During custom-element upgrade, HTMLElement's constructor must return the
 // already-existing element being upgraded. A class constructor cannot be
 // invoked with `.call(existingElement)`, so the registry and Element
@@ -2210,7 +2230,7 @@ let _scriptingEnabled = true;
 let _sandboxOpaqueOrigin = false;
 function __prepareInsertedScript(script) {
   if (!_scriptingEnabled) return;
-  if (!__obscuraCore.ops.op_script_try_start(script._nid)) return;
+  if (!__obscuraCore.ops.op_script_try_start(script._nid, _realmFrameId)) return;
   const scriptType = (script.getAttribute('type') || '').trim().toLowerCase();
   const isModule = scriptType === 'module';
   const isImportMap = scriptType === 'importmap';
@@ -2232,7 +2252,7 @@ function __prepareInsertedScript(script) {
     if (error) {
       console.error('Import map error:', error);
       queueMicrotask(() => {
-        try { script.dispatchEvent(new Event('error')); } catch (_) {}
+        try { _fireResourceEvent(script, 'error'); } catch (_) {}
       });
     }
     return;
@@ -2240,6 +2260,9 @@ function __prepareInsertedScript(script) {
   if (scriptType && !isModule && scriptType !== 'text/javascript' && scriptType !== 'application/javascript') {
     return;
   }
+  // HTML "prepare the script element": classic scripts with `nomodule` do not
+  // run in a browser that supports module scripts.
+  if (!isModule && script.hasAttribute('nomodule')) return;
   const src = script.getAttribute('src');
   const code = src ? "" : script.textContent;
   if (!src && !code) return;
@@ -2272,9 +2295,8 @@ function __prepareInsertedScript(script) {
       url: fullUrl,
       isModule,
       nid: script._nid,
-      prevNid,
       pageOrigin,
-      dispatchEvent: (ev) => { try { script.dispatchEvent(ev); } catch(e) {} },
+      fireEvent: (type) => _fireResourceEvent(script, type),
     };
     // Non-parser-inserted external scripts are async by default, but scripts
     // prepared while the document is still loading still delay window.load.
@@ -2283,7 +2305,6 @@ function __prepareInsertedScript(script) {
     task.delaysLoad = globalThis.document?.readyState !== 'complete';
     if (task.delaysLoad) __dynLoadDelayingPending++;
     if (parserInserted && !isModule) {
-      task.prevNid = 0;
       if (parserBlocking) __parserBlockingScriptPending++;
       __parserBlockingScriptQueue.push({ task, blocking: parserBlocking });
       __processParserBlockingScriptQueue();
@@ -2317,9 +2338,8 @@ function __prepareInsertedScript(script) {
       url: dataUrl,
       isModule: true,
       nid: script._nid,
-      prevNid,
       pageOrigin: "",
-      dispatchEvent: (ev) => { try { script.dispatchEvent(ev); } catch(e) {} },
+      fireEvent: (type) => _fireResourceEvent(script, type),
       delaysLoad: globalThis.document?.readyState !== 'complete',
     };
     if (task.delaysLoad) __dynLoadDelayingPending++;
@@ -2333,15 +2353,14 @@ function __prepareInsertedScript(script) {
         inlineCode: code,
         isModule: false,
         nid: script._nid,
-        prevNid: 0,
-        dispatchEvent: () => {},
+        fireEvent: () => {},
         delaysLoad: false,
       },
     });
     __processParserBlockingScriptQueue();
   } else {
     globalThis.__currentScriptNid = script._nid;
-    try { (0, eval)(code); }
+    try { _executeClassicScript(code); }
     catch(e) { console.error('Dynamic inline script error:', e.message); }
     finally { globalThis.__currentScriptNid = prevNid || 0; }
   }
@@ -2363,6 +2382,7 @@ function _runPostConnectionSteps(nodes) {
       __prepareInsertedSubtree(n);
       if (n instanceof Element && n.tagName === 'LINK') _loadLinkedStylesheet(n);
     }
+    for (const n of nodes) _connectCustomElements(n, true);
   } finally {
     _postConnection = outer;
   }
@@ -2379,6 +2399,75 @@ function _iframeConnectionPending(iframe) {
   return false;
 }
 
+// Custom element reactions for connection changes. Only defined names are
+// queried, so a page without definitions pays one Map size check per
+// insertion or removal. The reactions run once the DOM operation is done.
+let _customElementSelector = '';
+let _customElementSelectorSize = 0;
+function _definedCustomElementsIn(root, inclusive) {
+  const registry = globalThis.customElements?._registry;
+  if (!registry || registry.size === 0) return null;
+  const type = root.nodeType;
+  if (type !== 1 && type !== 11) return null;
+  if (_customElementSelectorSize !== registry.size) {
+    _customElementSelector = Array.from(registry.keys(), (name) => name.replace(/\./g, '\\.')).join(',');
+    _customElementSelectorSize = registry.size;
+  }
+  const found = [];
+  if (inclusive && type === 1 && registry.has(root.localName)) _pushCustomElementTree(root, found);
+  const ids = _domParse("query_selector_all_scoped", root._nid, _customElementSelector) || [];
+  for (const nid of ids) {
+    const el = _wrapEl(+nid);
+    if (el) _pushCustomElementTree(el, found);
+  }
+  return found;
+}
+// Shadow-including tree order: a custom element, then the defined elements of
+// its shadow tree, then its light descendants. Only custom element hosts are
+// visited, which is where components keep nested components.
+function _pushCustomElementTree(el, found) {
+  found.push(el);
+  const shadow = _shadowRootForHost(el, true);
+  if (shadow) {
+    const nested = _definedCustomElementsIn(shadow, false);
+    if (nested) for (const inner of nested) found.push(inner);
+  }
+}
+// Upgrades or connects the defined elements of a subtree that just became
+// connected, in tree order.
+function _connectCustomElements(root, inclusive) {
+  const elements = _definedCustomElementsIn(root, inclusive);
+  if (!elements || elements.length === 0 || !root.isConnected) return;
+  const registry = globalThis.customElements;
+  for (const el of elements) {
+    if (!el.__customUpgraded) registry._upgradeElement(el, registry._registry.get(el.localName));
+    else _customElementCallback(el, 'connectedCallback');
+  }
+}
+// Collected before a connected subtree leaves the tree, called after.
+function _connectedCustomElementsIn(root, inclusive) {
+  const elements = _definedCustomElementsIn(root, inclusive);
+  if (!elements || elements.length === 0 || !root.isConnected) return null;
+  return elements;
+}
+function _disconnectCustomElements(elements) {
+  if (elements) for (const el of elements) _customElementCallback(el, 'disconnectedCallback');
+}
+function _customElementCallback(el, name, args) {
+  if (!el.__customUpgraded || el.__customUpgradeFailed) return;
+  const callback = el[name];
+  if (typeof callback !== 'function') return;
+  try { callback.apply(el, args || []); }
+  catch (e) { globalThis.reportError?.(e); }
+}
+// attributeChangedCallback: the old value is only read for an upgraded
+// element whose definition observes the attribute.
+function _customElementObserves(el, localName) {
+  if (!el.__customUpgraded || el.__customUpgradeFailed) return false;
+  const observed = globalThis.customElements?._observedAttributes?.get(el.localName);
+  return !!observed && observed.has(localName);
+}
+
 function __prepareInsertedSubtree(root) {
   // HTML's script preparation algorithm leaves a disconnected script
   // unstarted.  When an ancestor is later connected, insertion steps visit
@@ -2390,7 +2479,7 @@ function __prepareInsertedSubtree(root) {
     scripts.push(root);
     seen.add(root._nid);
   }
-  const ids = _domParse("query_selector_all_scoped", root._nid, "script,iframe") || [];
+  const ids = _domParse("query_selector_all_scoped", root._nid, "script,iframe,img[onload],img[onerror]") || [];
   for (const nid of ids) {
     const script = _wrapEl(+nid);
     if (script && !seen.has(script._nid)) {
@@ -2399,9 +2488,12 @@ function __prepareInsertedSubtree(root) {
     }
   }
   for (const script of scripts) {
+    // Constructing an image wrapper starts its content-handler lifecycle.
+    if (script.localName === 'img') continue;
     if (_postConnection) _postConnection.cursor = script;
     if (script.localName === 'iframe') {
       if (script.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue;
+      _connectFrameContext(script);
       if (script.hasAttribute('srcdoc')) script._loadIframeSrcdoc();
       else {
         const src = script.getAttribute('src');
@@ -2457,7 +2549,7 @@ function _registerForeignDocument() { _foreignDocumentCount++; }
 // A Document without a browsing context, backed by its own native tree root.
 function _createDetachedDocument(contentType, xml) {
   const nid = +_dom("create_document_fragment");
-  const DocumentClass = xml ? (globalThis.XMLDocument || Document) : Document;
+  const DocumentClass = xml ? _nativeXMLDocument : Document;
   const doc = new DocumentClass(nid);
   doc._detached = true;
   doc._contentType = contentType;
@@ -2705,6 +2797,7 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
   const [previousSibling, nextSibling] = observed ? _recordSiblings(child) : [null, null];
   const removedWindowNames = _windowNamedNamesInTree(child);
   if (child instanceof Element) _releaseLinkedStylesheetsIn(child);
+  const leavingCustomElements = _connectedCustomElementsIn(child, true);
   const parentConnected = parent.isConnected;
   const removed = _dom("remove_child", child._nid) === "true";
   if (!removed) {
@@ -2716,12 +2809,14 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
   _detachStyleSheetsInSubtree(child);
   _reconcileWindowNamedProperties(removedWindowNames);
   if (observed) _queueTreeMutationRecord(parent, [], [child], previousSibling, nextSibling);
+  _disconnectCustomElements(leavingCustomElements);
 }
 
 // Move one node under `parent` before `child` (append when null). A node
 // that still has a parent is removed from it first, which old-parent
 // observers see as a removal (adopt runs "remove" before inserting).
 function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
+  let leavingCustomElements = null;
   if (node._shadowParent) {
     node._shadowParent.removeChild(node);
   } else {
@@ -2732,6 +2827,7 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
         _queueTreeMutationRecord(oldParent, [], [node], previousSibling, nextSibling);
       }
       _detachStyleSheetsInSubtree(node);
+      leavingCustomElements = _connectedCustomElementsIn(node, true);
     }
   }
   const parentConnected = parent.isConnected;
@@ -2746,6 +2842,7 @@ function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
   _seedInsertedTreeState(node, parent, parentConnected);
   if (node._nodeDocument !== undefined) node._nodeDocument = undefined;
   _registerWindowNamedTree(node);
+  _disconnectCustomElements(leavingCustomElements);
 }
 
 // "Insert": returns the inserted nodes. `suppress` skips parent's record.
@@ -2972,7 +3069,7 @@ class Node {
   cloneNode(deep) {
     const t = this.nodeType;
     if (t === 9) {
-      const xml = this instanceof XMLDocument || (this._documentShim && _isXMLDocument(this));
+      const xml = this instanceof _nativeXMLDocument || (this._documentShim && _isXMLDocument(this));
       const clone = _createDetachedDocument(this.contentType, !!xml);
       clone._documentURL = this.URL;
       clone._documentEncoding = this.characterSet;
@@ -3124,7 +3221,7 @@ class Node {
     _eventTargetRemove(this, type, callback, options);
   }
   dispatchEvent(event) {
-    return _eventTargetDispatch(this, event);
+    return _eventTargetDispatch(this, event, true);
   }
 }
 class CharacterData extends Node {
@@ -3242,7 +3339,7 @@ class DOMTokenList {
   }
   get length() { return this._tokens().length; }
   get value() { return this._el.getAttribute(this._attr) || ""; }
-  set value(v) { this._el.setAttribute(this._attr, String(v)); }
+  set value(v) { this._el.setAttribute(this._attr, `${v}`); }
   item(i) { const t = this._tokens(); return (i >= 0 && i < t.length) ? t[i] : null; }
   contains(token) { return this._tokens().includes(String(token)); }
   add(...tokens) {
@@ -3428,6 +3525,13 @@ function _setElemHrefPart(el, part, value) {
   const c = _urlSetOp(u.href, part, value);
   if (c) el.setAttribute('href', c.href);
 }
+
+// Unknown input types use the text state and support selection.
+const _INPUT_NO_SELECTION_TYPES = new Set([
+  'hidden', 'email', 'date', 'month', 'week', 'time', 'datetime-local',
+  'number', 'range', 'color', 'checkbox', 'radio', 'file',
+  'submit', 'image', 'reset', 'button',
+]);
 
 // --- <input> number/date conversion (valueAsNumber/valueAsDate/stepUp/Down) ---
 // Applicable types and their step scale factor + default step (HTML spec).
@@ -4036,7 +4140,7 @@ class Animation {
   reverse() { throw new DOMException('reverse() is not implemented for this animation', 'NotSupportedError'); }
   addEventListener(type, callback, options) { _eventTargetAdd(this, type, callback, options); }
   removeEventListener(type, callback, options) { _eventTargetRemove(this, type, callback, options); }
-  dispatchEvent(event) { return _eventTargetDispatch(this, event); }
+  dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
 }
 
 class DocumentTimeline {
@@ -4223,6 +4327,7 @@ class Element extends Node {
     // retained CSSStyleSheet wrappers cannot keep stale owner/source nodes.
     for (const style of this.querySelectorAll("style")) _detachStyleSheet(style);
     _releaseLinkedStylesheetsIn(this);
+    const leavingCustomElements = _connectedCustomElementsIn(this, false);
     let oldChildren = [];
     let newChildren = [];
     if (globalThis.__mutationObservers?.length) {
@@ -4235,11 +4340,13 @@ class Element extends Node {
     // before script can synchronously read `window.someId`.
     _registerWindowNamedTree(this);
     _reconcileWindowNamedProperties(previousWindowNames);
-    _connectInsertedFrames(this, html);
+    _connectInsertedResources(this, html);
     if (globalThis.__mutationObservers?.length) {
       newChildren = _domParse("child_nodes", this._nid) || [];
       globalThis.__notifyMutation('childList', this._nid, newChildren, oldChildren);
     }
+    _disconnectCustomElements(leavingCustomElements);
+    _connectCustomElements(this, false);
   }
   get outerHTML() { return _domParse("outer_html", this._nid) ?? ""; }
   get innerText() {
@@ -4359,6 +4466,7 @@ class Element extends Node {
       ? this.getAttribute(n)
       : null;
     const observedOldValue = _attributeOldValuesWanted() ? this.getAttribute(n) : null;
+    const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : undefined;
     const value = String(v);
     _dom("set_attribute", this._nid, n + "\0" + value);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
@@ -4379,13 +4487,10 @@ class Element extends Node {
       }
     }
     if (n === "style") _elementStyleGet(this)?._replaceFromAttribute(value);
-    if (n === "onload" && _isWindowReflectingBodyElement(this)) {
-      _windowOnloadOverrideSet = false;
-      _windowOnloadOverride = null;
-      if (this.__inlineHandlerCache) delete this.__inlineHandlerCache.onload;
-    }
+    _eventHandlerAttributeChanged(this, n);
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     if (_hasMutationObservers()) _queueAttributeMutationRecord(this, n, null, observedOldValue);
+    if (customOldValue !== undefined) _customElementCallback(this, 'attributeChangedCallback', [n, customOldValue, value, null]);
     if (this.localName === "source"
         && (n === "srcset" || n === "sizes" || n === "media" || n === "type")) {
       const picture = this.parentElement;
@@ -4407,7 +4512,9 @@ class Element extends Node {
       ? this.hasAttribute('open')
       : null;
     const observedOldValue = _attributeOldValuesWanted() ? this.getAttributeNS(ns, localName) : null;
+    const customOldValue = _customElementObserves(this, localName) ? this.getAttributeNS(ns, localName) : undefined;
     _dom("set_attribute_ns", this._nid, ns + "\0" + n + "\0" + value);
+    if (ns === '') _eventHandlerAttributeChanged(this, n);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (_hasMutationObservers()) _queueAttributeMutationRecord(this, localName, ns || null, observedOldValue);
     // Namespace-aware writes can replace an attribute by namespace/local name
@@ -4416,6 +4523,7 @@ class Element extends Node {
     this._nullNamespaceAttrs = null;
     if (ns === '' && n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrcdoc(true);
     if (ns === "" && n === "style") _elementStyleGet(this)?._replaceFromAttribute(value);
+    if (customOldValue !== undefined) _customElementCallback(this, 'attributeChangedCallback', [localName, customOldValue, value, ns || null]);
   }
   removeAttribute(n) {
     n = _htmlAttrName(this, n);
@@ -4428,6 +4536,8 @@ class Element extends Node {
       ? this.getAttribute(n)
       : null;
     const observedOldValue = _hasMutationObservers() ? this.getAttribute(n) : null;
+    const customOldValue = _customElementObserves(this, n) ? this.getAttribute(n) : null;
+    const handlerWasPresent = n.startsWith('on') && this.hasAttribute(n);
     _dom("remove_attribute", this._nid, n);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (observedOldValue !== null) _queueAttributeMutationRecord(this, n, null, observedOldValue);
@@ -4440,11 +4550,7 @@ class Element extends Node {
       _reconcileWindowNamedProperty(previousWindowName);
     }
     if (n === "style") _elementStyleGet(this)?._replaceFromAttribute("");
-    if (n === "onload" && _isWindowReflectingBodyElement(this)) {
-      _windowOnloadOverrideSet = false;
-      _windowOnloadOverride = null;
-      if (this.__inlineHandlerCache) delete this.__inlineHandlerCache.onload;
-    }
+    if (handlerWasPresent) _eventHandlerAttributeChanged(this, n);
     if (popoverPrev !== undefined) this._popoverTypeMaybeChanged(popoverPrev);
     if (this.localName === "source"
         && (n === "srcset" || n === "sizes" || n === "media" || n === "type")) {
@@ -4456,6 +4562,7 @@ class Element extends Node {
         image._imageSourceChanged();
       }
     }
+    if (customOldValue !== null) _customElementCallback(this, 'attributeChangedCallback', [n, customOldValue, null, null]);
   }
   removeAttributeNS(ns, n) {
     ns = String(ns == null ? "" : ns);
@@ -4465,12 +4572,16 @@ class Element extends Node {
       : null;
     if (ns === '' && n === 'srcdoc' && this.localName === 'iframe' && this.getAttributeNS(ns, n) === null) return;
     const observedOldValue = _hasMutationObservers() ? this.getAttributeNS(ns, n) : null;
+    const customOldValue = _customElementObserves(this, n) ? this.getAttributeNS(ns, n) : null;
+    const handlerWasPresent = ns === '' && n.startsWith('on') && this.getAttributeNS(ns, n) !== null;
     _dom("remove_attribute_ns", this._nid, ns + "\0" + n);
+    if (handlerWasPresent) _eventHandlerAttributeChanged(this, n);
     if (detailsWasOpen !== null) _queueDetailsToggle(this, detailsWasOpen);
     if (observedOldValue !== null) _queueAttributeMutationRecord(this, n, ns || null, observedOldValue);
     this._nullNamespaceAttrs = null;
     if (ns === '' && n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrc(this.getAttribute('src') || 'about:blank');
     if (ns === "" && n === "style") _elementStyleGet(this)?._replaceFromAttribute("");
+    if (customOldValue !== null) _customElementCallback(this, 'attributeChangedCallback', [n, customOldValue, null, ns || null]);
   }
   hasAttribute(n) { return this.getAttribute(n) !== null; }
   hasAttributes() { return this.attributes.length > 0; }
@@ -4599,7 +4710,7 @@ class Element extends Node {
     _eventTargetRemove(this, type, handler, opts);
   }
   dispatchEvent(event) {
-    return _domEventDispatch(this, event);
+    return _domEventDispatch(this, event, true);
   }
   _resolveInlineHandler(name) {
     if (!_scriptingEnabled) return null;
@@ -4608,7 +4719,7 @@ class Element extends Node {
     const cache = this.__inlineHandlerCache || (this.__inlineHandlerCache = {});
     if (Object.prototype.hasOwnProperty.call(cache, name)) return cache[name];
     const src = this.getAttribute && this.getAttribute(name);
-    if (!src) { cache[name] = null; return null; }
+    if (src == null) { cache[name] = null; return null; }
     try {
       cache[name] = new Function('event', src);
     } catch (e) {
@@ -4670,7 +4781,7 @@ class Element extends Node {
     }
     const _clickEvent = new MouseEvent("click", {bubbles: true, cancelable: true});
     if (_trusted) globalThis.__obscura_markTrusted(_clickEvent);
-    const cancelled = !this.dispatchEvent(_clickEvent);
+    const cancelled = !_domEventDispatch(this, _clickEvent);
     if (cancelled) {
       if (_radioStates) { for (let i = 0; i < _radioStates.length; i++) _setInputChecked(_radioStates[i][0], _radioStates[i][1]); }
       else if (_checkable) { _setInputChecked(this, _oldChecked); _setInputIndeterminate(this, _oldIndeterminate); }
@@ -4680,7 +4791,7 @@ class Element extends Node {
       for (const _type of ['input', 'change']) {
         const _e = new Event(_type, {bubbles: true});
         if (_trusted) globalThis.__obscura_markTrusted(_e);
-        try { this.dispatchEvent(_e); } catch (e) {}
+        try { _domEventDispatch(this, _e); } catch (e) {}
       }
       return;
     }
@@ -4712,7 +4823,7 @@ class Element extends Node {
       // click path in input.rs, which already treats <input type=image> as a
       // submit button.
       if (_isSubmitButton(this)) {
-        const form = this.closest ? this.closest('form') : null;
+        const form = this.form;
         // A real submit-button click fires the cancelable submit event, so use
         // requestSubmit() (not the plain submit() method, which now bypasses it).
         if (form && typeof form.requestSubmit === 'function') {
@@ -4727,22 +4838,22 @@ class Element extends Node {
     const previous = globalThis.__obscura_focused || null;
     if (previous === this) return;
     if (previous) {
-      previous.dispatchEvent(globalThis.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: this })));
-      previous.dispatchEvent(globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: this })));
+      _dispatchDomEvent(previous, globalThis.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: this })));
+      _dispatchDomEvent(previous, globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: this })));
     }
     globalThis.__obscura_focused = this;
     globalThis.__obscura_click_target = this;
     // Keep the tree's focused-area slot current so :focus/:focus-within match.
     globalThis.__obscura_setFocused?.(this);
-    this.dispatchEvent(globalThis.__obscura_markTrusted(new FocusEvent('focus', { relatedTarget: previous })));
-    this.dispatchEvent(globalThis.__obscura_markTrusted(new FocusEvent('focusin', { bubbles: true, composed: true, relatedTarget: previous })));
+    _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focus', { relatedTarget: previous })));
+    _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focusin', { bubbles: true, composed: true, relatedTarget: previous })));
   }
   blur() {
     if (globalThis.__obscura_focused !== this) return;
     globalThis.__obscura_focused = null;
     globalThis.__obscura_setFocused?.(null);
-    this.dispatchEvent(globalThis.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: null })));
-    this.dispatchEvent(globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: null })));
+    _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('blur', { relatedTarget: null })));
+    _dispatchDomEvent(this, globalThis.__obscura_markTrusted(new FocusEvent('focusout', { bubbles: true, composed: true, relatedTarget: null })));
   }
 
   // --- Popover API (HTML "popover") ---------------------------------------
@@ -4843,10 +4954,10 @@ class Element extends Node {
   set open(v) { if (v) { if (!this.hasAttribute('open')) this.setAttribute('open', ''); } else if (this.hasAttribute('open')) { this.removeAttribute('open'); this._dialogModal = false; } }
   get returnValue() { return this._returnValue != null ? this._returnValue : ''; }
   set returnValue(v) { this._returnValue = String(v); }
-  get oncancel() { return this._oncancel || null; }
-  set oncancel(f) { this._oncancel = typeof f === 'function' ? f : null; }
-  get onclose() { return this._onclose || null; }
-  set onclose(f) { this._onclose = typeof f === 'function' ? f : null; }
+  get oncancel() { return _eventHandlerGet.call(this, 'oncancel', 'element'); }
+  set oncancel(value) { _eventHandlerSet.call(this, 'oncancel', 'element', value); }
+  get onclose() { return _eventHandlerGet.call(this, 'onclose', 'element'); }
+  set onclose(value) { _eventHandlerSet.call(this, 'onclose', 'element', value); }
   get closedBy() { const v = (this.getAttribute('closedby') || '').toLowerCase(); return (v === 'any' || v === 'closerequest' || v === 'none') ? v : 'auto'; }
   set closedBy(v) { this.setAttribute('closedby', String(v)); }
   show() {
@@ -4898,7 +5009,8 @@ class Element extends Node {
     const tag = this.localName;
     if (tag === 'select') {
       // Selected option wins; otherwise first option (HTML default).
-      const opts = this.querySelectorAll('option');
+      const opts = this.namespaceURI === 'http://www.w3.org/1999/xhtml'
+        ? _selectOptions(this) : this.querySelectorAll('option');
       for (let i = 0; i < opts.length; i++) {
         if (opts[i].selected) {
           return opts[i].getAttribute('value') !== null ? opts[i].getAttribute('value') : opts[i].textContent;
@@ -4951,7 +5063,8 @@ class Element extends Node {
       // itself. Dispatching here fed pages that assign inside a change
       // handler back into that handler in an infinite loop.
       const wanted = String(v);
-      const opts = this.querySelectorAll('option');
+      const opts = this.namespaceURI === 'http://www.w3.org/1999/xhtml'
+        ? _selectOptions(this) : this.querySelectorAll('option');
       for (let i = 0; i < opts.length; i++) {
         const attrV = opts[i].getAttribute('value');
         const optVal = attrV !== null ? attrV : opts[i].textContent;
@@ -4960,10 +5073,32 @@ class Element extends Node {
       return;
     }
     const value = String(v);
+    const type = tag === 'input' ? (this.getAttribute('type') || 'text').toLowerCase() : '';
+    const supportsSelection = tag === 'textarea' ||
+      (tag === 'input' && !_INPUT_NO_SELECTION_TYPES.has(type));
+    let changed = false;
+    if (supportsSelection) {
+      if (_formValues[this._nid] === undefined) _loadFormState(this._nid);
+      let previous = _formValues[this._nid];
+      if (previous === undefined) {
+        previous = (tag === 'textarea'
+          ? _domParse('text_content', this._nid)
+          : _domParse('get_attribute', this._nid, 'value')) ?? '';
+      }
+      changed = previous !== value;
+    }
     _formValues[this._nid] = value;
     _dom("set_form_value", this._nid, value);
     if (tag === 'textarea') {
       this.textContent = value;
+    }
+    // Assigning the same value preserves selection. Internal updates must not
+    // invoke a page override of setSelectionRange().
+    if (changed || (supportsSelection && !_ns_selectionStart.has(this))) {
+      const position = changed ? value.length : 0;
+      _ns_selectionStart.set(this, position);
+      _ns_selectionEnd.set(this, position);
+      _ns_selectionDir.set(this, 'none');
     }
   }
   get min() { return this.getAttribute('min') || ''; }
@@ -5216,6 +5351,7 @@ class Element extends Node {
     _resetIframeElement(this);
   }
   _loadIframeSrc(url, submission) {
+    _connectFrameContext(this);
     if (!submission && this.hasAttribute('srcdoc')) { this._loadIframeSrcdoc(); return; }
     if (url === 'about:blank' || !url) { this._resetIframeFrame(); if (submission) _ensureInitialFrameRealm(this); return; }
     let fullUrl = url;
@@ -5253,7 +5389,12 @@ class Element extends Node {
           loadedUrl, html, Math.round(box.width) || 300, Math.round(box.height) || 150, el._nid);
         if (el._frameId) globalThis.__obscura_frameElements[el._frameId] = el;
         el._iframeDoc = el._iframeOpaque ? null : new _IframeDocument(html, loadedUrl, el);
-        el._iframeWin = el._iframeOpaque ? _remoteWindow(el._frameId) : new _IframeWindow(el._iframeDoc, loadedUrl);
+        if (el._iframeOpaque) {
+          const contextId = _connectFrameContext(el);
+          el._iframeWin = contextId < 0 ? null : _remoteContextWindow(contextId);
+        } else {
+          el._iframeWin = new _IframeWindow(el._iframeDoc, loadedUrl);
+        }
         // Bind the window to the realm the host just queued. This is what makes
         // posting into the frame reach the frame's own listeners, and makes a
         // message coming back out arrive with this window as its `source`.
@@ -5284,6 +5425,7 @@ class Element extends Node {
   }
   _loadIframeSrcdoc(force = false) {
     if (this.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !this.isConnected) return;
+    _connectFrameContext(this);
     const html = this.getAttribute('srcdoc');
     if (html === null) return;
     if (!force && this._iframeLoadingUrl === 'about:srcdoc' && this._iframeSrcdoc === html) return;
@@ -5331,7 +5473,10 @@ class Element extends Node {
   get contentWindow() {
     if (this.localName !== 'iframe') return undefined;
     if (_postConnection && _iframeConnectionPending(this)) return null;
-    if (_ensureInitialFrameRealm(this) === false) return null;
+    if (_ensureInitialFrameRealm(this) === false) {
+      const contextId = _connectFrameContext(this);
+      return contextId < 0 ? null : _remoteContextWindow(contextId);
+    }
     if (this._iframeOpaque && this._frameId) return _remoteWindow(this._frameId);
     if (_frameObjectsFor(this)) {
       const win = _frameWindowFor(this._frameId);
@@ -5352,9 +5497,7 @@ class Element extends Node {
   get method() { return this.getAttribute("method") || "get"; }
   set method(v) { this.setAttribute("method", v); }
   get form() {
-    let p = this.parentNode;
-    while (p && p.localName !== 'form') p = p.parentNode;
-    return p;
+    return _formOwner(this);
   }
   // Label association, per the HTML labelable-elements list. Playwright's
   // getByLabel and its follow-label retargeting read these; without them a
@@ -5397,24 +5540,27 @@ class Element extends Node {
   }
   get options() {
     if (this.localName !== 'select') return [];
-    return HTMLCollection._from(this.querySelectorAll('option'));
+    return HTMLCollection._from(this.namespaceURI === 'http://www.w3.org/1999/xhtml'
+      ? _selectOptions(this) : this.querySelectorAll('option'));
   }
   add(item, before = null) {
-    if (this.localName !== 'select') {
-      throw new TypeError("Illegal invocation");
-    }
-    if (!item || item.nodeType !== 1
+    _selectApply(_validateSelect, this, []);
+    if (!_isDomNode(item) || item.nodeType !== 1
+        || item.namespaceURI !== 'http://www.w3.org/1999/xhtml'
         || (item.localName !== 'option' && item.localName !== 'optgroup')) {
       throw new TypeError("Failed to execute 'add' on 'HTMLSelectElement': parameter 1 is not of type 'HTMLOptionElement' or 'HTMLOptGroupElement'.");
     }
-    if (typeof before === 'number') {
-      const reference = this.options[before] || null;
-      this.insertBefore(item, reference);
-    } else if (before == null) {
-      this.appendChild(item);
-    } else {
-      this.insertBefore(item, before);
+    let reference = before;
+    if (before !== null && !(_isDomNode(before) && before.nodeType === 1
+        && before.namespaceURI === 'http://www.w3.org/1999/xhtml')) {
+      const index = +before | 0;
+      reference = _selectOptions(this)[index] || null;
     }
+    if (reference && (reference === this || !this.contains(reference))) {
+      throw new DOMException("The reference node is not a descendant of this select.", "NotFoundError");
+    }
+    const parent = reference ? reference.parentNode : this;
+    parent.insertBefore(item, reference);
   }
   get selectedIndex() {
     const opts = this.options;
@@ -5463,13 +5609,15 @@ class Element extends Node {
   }
   _navigateSubmit(submitter) {
     const pairs = [];
-    const fields = this.querySelectorAll('input, select, textarea');
+    const enc = (s) => encodeURIComponent(s).replace(/%20/g, '+').replace(/!/g, '%21');
+    const fields = _formControls(this);
     for (let i = 0; i < fields.length; i++) {
       const f = fields[i];
+      const tag = f.localName;
+      if (!['input', 'select', 'textarea', 'button'].includes(tag)) continue;
       const name = f.getAttribute('name');
       if (!name) continue;
-      if (f.getAttribute('disabled') !== null) continue;
-      const tag = f.localName;
+      if (_isActuallyDisabled(f)) continue;
       const type = (f.getAttribute('type') || '').toLowerCase();
       if ((type === 'checkbox' || type === 'radio') && !f.checked) continue;
       if (type === 'file' || type === 'reset') continue;
@@ -5481,14 +5629,36 @@ class Element extends Node {
 
       let val;
       if (tag === 'select') {
-        const opt = f.querySelector('option[selected]') || f.querySelector('option');
-        val = opt ? (opt.getAttribute('value') !== null ? opt.getAttribute('value') : opt.textContent) : '';
+        const opts = _selectOptions(f);
+        const multiple = f.hasAttribute('multiple');
+        const chosen = [];
+        let explicit = false;
+        let firstEnabled = null;
+        for (const opt of opts) {
+          explicit ||= opt._selected !== undefined;
+          const parent = opt.parentElement;
+          const disabled = opt.hasAttribute('disabled')
+            || (parent && parent.namespaceURI === 'http://www.w3.org/1999/xhtml'
+                && parent.localName === 'optgroup' && parent.hasAttribute('disabled'));
+          if (!disabled && !firstEnabled) firstEnabled = opt;
+          if (opt.selected) {
+            if (!multiple) chosen.length = 0;
+            chosen.push([opt, disabled]);
+          }
+        }
+        if (!multiple && !chosen.length && !explicit
+            && (parseInt(f.getAttribute('size'), 10) || 0) <= 1 && firstEnabled) {
+          chosen.push([firstEnabled, false]);
+        }
+        for (const [opt, disabled] of chosen) {
+          if (!disabled) pairs.push(enc(name) + '=' + enc(opt.getAttribute('value') ?? opt.textContent));
+        }
+        continue;
       } else if (tag === 'textarea') {
         val = f.value || f.textContent || '';
       } else {
         val = f.value !== undefined ? f.value : (f.getAttribute('value') || '');
       }
-      const enc = (s) => encodeURIComponent(s).replace(/%20/g, '+').replace(/!/g, '%21');
       pairs.push(enc(name) + '=' + enc(val));
     }
 
@@ -6433,11 +6603,21 @@ class DOMImplementation {
   get [Symbol.toStringTag]() { return "DOMImplementation"; }
 }
 
-const _documentInstances = new WeakSet();
+const _documentInstances = new WeakMap();
+const _documentRootState = Function.prototype.call.bind(WeakMap.prototype.get);
+const _setDocumentRootState = Function.prototype.call.bind(WeakMap.prototype.set);
+function _documentPart(receiver, name, command) {
+  if (receiver === _document) return _wrapEl(+_dom(command));
+  const member = _documentRealmMember(receiver, name);
+  if (member) return Reflect.apply(member, receiver, []);
+  const root = _documentRootState(_documentInstances, receiver);
+  if (root === undefined) throw new TypeError('Illegal invocation');
+  return _wrapEl(+_dom(command, root.nid, root.element ? 'element' : ''));
+}
 class Document extends Node {
   constructor(nid) {
     super(nid);
-    _documentInstances.add(this);
+    _setDocumentRootState(_documentInstances, this, { nid:typeof nid === 'number' ? nid : -1, element:false });
   }
   get timeline() {
     if (!this._timeline) {
@@ -6449,10 +6629,7 @@ class Document extends Node {
     return Array.from(_waapiAnimations).filter(animation => animation.playState !== 'idle'
       && (animation.playState !== 'finished' || animation.effect?._timing.fill === 'forwards' || animation.effect?._timing.fill === 'both'));
   }
-  get documentElement() {
-    if (this._detached) return _childNodeOfType(this, 1);
-    return _wrapEl(+_dom("document_element"));
-  }
+  get documentElement() { return _documentPart(this, 'documentElement', 'document_element'); }
   get children() {
     const root = this.documentElement;
     return HTMLCollection._from(root ? [root] : []);
@@ -6460,8 +6637,8 @@ class Document extends Node {
   get childElementCount() { return this.documentElement ? 1 : 0; }
   get firstElementChild() { return this.documentElement; }
   get lastElementChild() { return this.documentElement; }
-  get head() { return this.querySelector("head"); }
-  get body() { return this.querySelector("body"); }
+  get head() { return _documentPart(this, 'head', 'document_head'); }
+  get body() { return _documentPart(this, 'body', 'document_body'); }
   get doctype() {
     if (this._detached) return _childNodeOfType(this, 10);
     if (this._doctype !== undefined) return this._doctype;
@@ -6553,7 +6730,7 @@ class Document extends Node {
   // are WHATWG aliases. A node-less document (DOMParser/createDocument) has no
   // backing encoding and reports UTF-8.
   get characterSet() { return this._documentEncoding || ((this._nid === undefined || this._nid === null || this._detached) ? "UTF-8" : _docEncoding()); }
-  get [Symbol.toStringTag]() { return this instanceof XMLDocument ? "XMLDocument" : (_isXMLDocument(this) ? "Document" : "HTMLDocument"); }
+  get [Symbol.toStringTag]() { return this instanceof _nativeXMLDocument ? "XMLDocument" : (_isXMLDocument(this) ? "Document" : "HTMLDocument"); }
   get charset() { return this.characterSet; }
   get inputEncoding() { return this.characterSet; }
   get contentType() {
@@ -6782,7 +6959,7 @@ class Document extends Node {
     _eventTargetRemove(this, type, fn, opts);
   }
   dispatchEvent(event) {
-    return _domEventDispatch(this, event);
+    return _domEventDispatch(this, event, true);
   }
   createTreeWalker(root, whatToShow, filter) {
     // whatToShow is unsigned long; default SHOW_ALL only when the arg is omitted.
@@ -7088,7 +7265,7 @@ class Document extends Node {
   queryCommandSupported(commandId) {
     const method = _documentRealmMember(this, 'queryCommandSupported');
     if (method) return Reflect.apply(method, this, arguments);
-    if (!_documentInstances.has(this)) throw new TypeError('Illegal invocation');
+    if (_documentRootState(_documentInstances, this) === undefined) throw new TypeError('Illegal invocation');
     if (arguments.length < 1) throw new TypeError('queryCommandSupported requires 1 argument');
     commandId = `${commandId}`;
     // execCommand currently implements no editing commands. Feature detection
@@ -7141,7 +7318,7 @@ function _insertWrittenNodes(doc, placements) {
 // Preserve the receiver realm's implementations even if a membrane remaps the
 // document's public prototype. The ordinary own-document path makes no op call.
 function _documentRealmMember(receiver, name) {
-  return receiver === globalThis.document ? undefined
+  return receiver === _document ? undefined
     : __obscuraCore.ops.op_document_realm_member(receiver, name, _realmFrameId);
 }
 
@@ -7149,19 +7326,28 @@ class DocumentFragment extends Node {
   constructor(nid) {
     const created = nid === undefined;
     super(created ? +_dom("create_document_fragment") : nid);
-    if (created) _seedDetachedTreeState(this);
+    if (created) {
+      _seedDetachedTreeState(this);
+      // Register the wrapper like createDocumentFragment() does. The native
+      // node reports node_type 9, so an unregistered fragment is re-wrapped
+      // as a Document the first time a child's parentNode misses the cache.
+      _cache.set(this._nid, this);
+    }
   }
   get nodeType() { return 11; }
   get nodeName() { return "#document-fragment"; }
   get innerHTML() { return _domParse("inner_html", this._nid) ?? ""; }
   set innerHTML(v) {
     const html = String(v ?? "");
+    const leavingCustomElements = _connectedCustomElementsIn(this, false);
     if (this._fragmentContext) {
       _dom("set_inner_html_context", this._nid, _fragmentContextPayload(this._fragmentContext, html));
     } else {
       _dom("set_inner_html", this._nid, html);
     }
-    _connectInsertedFrames(this, html);
+    _connectInsertedResources(this, html);
+    _disconnectCustomElements(leavingCustomElements);
+    _connectCustomElements(this, false);
   }
   querySelector(s) { return _wrapEl(+_dom("query_selector_scoped", this._nid, s)); }
   querySelectorAll(s) {
@@ -7219,6 +7405,7 @@ class DocumentType extends Node {
 }
 
 const _cache = new Map();
+const _nodeCacheGet = Map.prototype.get.bind(_cache);
 
 class TextTrackCue {
   constructor(startTime, endTime, text) {
@@ -7344,9 +7531,9 @@ class HTMLImageElement extends Element {
     this._imageInitialized = true;
     // Parser images stay lazy until script observes their lifecycle or paint
     // asks for the same cache entry. Inline handlers are observers too.
-    if (!this._imageComplete
+    if ((!this._imageComplete || this._imageCurrentSrc)
         && (this.hasAttribute("onload") || this.hasAttribute("onerror"))) {
-      this._queueImageRequest();
+      this._queueImageRequest(true);
     }
   }
 
@@ -7378,18 +7565,16 @@ class HTMLImageElement extends Element {
     this._queueImageRequest();
     return this._imageNaturalHeight;
   }
-  get onload() { return this._imageOnload || null; }
+  get onload() { return _eventHandlerGet.call(this, 'onload', 'element'); }
   set onload(value) {
-    this._imageOnload = typeof value === "function" ? value : null;
-    if (this._imageOnload) {
+    if (_eventHandlerSet.call(this, 'onload', 'element', value)) {
       this._refreshImageFromCache();
       this._queueImageRequest();
     }
   }
-  get onerror() { return this._imageOnerror || null; }
+  get onerror() { return _eventHandlerGet.call(this, 'onerror', 'element'); }
   set onerror(value) {
-    this._imageOnerror = typeof value === "function" ? value : null;
-    if (this._imageOnerror) {
+    if (_eventHandlerSet.call(this, 'onerror', 'element', value)) {
       this._refreshImageFromCache();
       this._queueImageRequest();
     }
@@ -7462,7 +7647,7 @@ class HTMLImageElement extends Element {
     const hasMetadataLoader = typeof __obscuraCore.ops.op_load_image_metadata === "function";
     this._adoptImageCandidate(hasMetadataLoader ? "" : this.src);
     this._imageCompletionDeferred = true;
-    this._refreshImageFromCache(true);
+    this._refreshImageFromCache(true, true);
     if (!this._imageComplete) this._queueImageRequest();
   }
 
@@ -7477,12 +7662,12 @@ class HTMLImageElement extends Element {
     this._imageComplete = !this._imageCurrentSrc;
   }
 
-  _queueImageRequest() {
-    if (this._imageQueued || this._imageComplete) return;
+  _queueImageRequest(reportCachedCompletion = false) {
+    if (this._imageQueued || (this._imageComplete && !reportCachedCompletion)) return;
     this._imageQueued = true;
     const request = this._imageRequest;
     setTimeout(() => {
-      if (request === this._imageRequest && !this._imageComplete) {
+      if (request === this._imageRequest && (!this._imageComplete || reportCachedCompletion)) {
         this._runImageRequest(request);
       } else if (request === this._imageRequest) {
         this._imageQueued = false;
@@ -7504,7 +7689,7 @@ class HTMLImageElement extends Element {
     try {
       const op = __obscuraCore.ops.op_load_image_metadata;
       if (typeof op === "function") {
-        Promise.resolve(op(this._nid >>> 0)).then(
+        Promise.resolve(op(this._nid >>> 0, _realmFrameId)).then(
           raw => {
             let metadata = null;
             try { metadata = JSON.parse(raw); }
@@ -7524,11 +7709,11 @@ class HTMLImageElement extends Element {
     }
   }
 
-  _refreshImageFromCache(deferCompletion) {
+  _refreshImageFromCache(deferCompletion, sourceChanged) {
     try {
       const op = __obscuraCore.ops.op_image_metadata;
       if (typeof op !== "function") return;
-      const metadata = JSON.parse(op(this._nid >>> 0, true));
+      const metadata = JSON.parse(op(this._nid >>> 0, !sourceChanged, _realmFrameId));
       if (!metadata) return;
       const selected = metadata.currentSrc ? String(metadata.currentSrc) : "";
       if (selected !== this._imageCurrentSrc) {
@@ -7757,41 +7942,47 @@ globalThis.VTTCue = VTTCue;
 const _htmlInterfaceToken = {};
 const _additionalHtmlElementClasses = Object.create(null);
 const _elementClassFor = (function _elementClassFor(nid) {
-  const tag = _domParse("tag_name", nid);
-  if (tag.includes(":") && _domParse("namespace_uri", nid) === "http://www.w3.org/1999/xhtml") {
-    return _elementClassForKnownName("http://www.w3.org/1999/xhtml", _domParse("local_name", nid));
+  // Canonical HTML names keep the scalar fast path. Other names carry their
+  // namespace/local name in the same native read rather than two more ops.
+  const info = _domParse("tag_name", nid, "interface");
+  const canonicalHTML = typeof info === 'string';
+  const tag = canonicalHTML ? info : info[0];
+  const namespace = canonicalHTML ? "http://www.w3.org/1999/xhtml" : info[1];
+  const localName = canonicalHTML ? null : info[2];
+  if (!canonicalHTML && tag.includes(":") && namespace === "http://www.w3.org/1999/xhtml") {
+    return _elementClassForKnownName(namespace, localName);
   }
   // HTML tagName values are ASCII-uppercase. Foreign SVG names retain their
   // case, so keep the common HTML path fast and only inspect the native
   // namespace for possible SVG wrappers.
-  if (tag && tag !== tag.toUpperCase()
-      && _domParse("namespace_uri", nid) === "http://www.w3.org/2000/svg") {
+  if (!canonicalHTML && tag && tag !== tag.toUpperCase()
+      && namespace === "http://www.w3.org/2000/svg") {
     const svgClass = _svgElementClasses[tag];
     if (svgClass) return svgClass;
     if (globalThis.SVGElement) return globalThis.SVGElement;
   }
   if (tag === "FORM" && globalThis.HTMLFormElement) return globalThis.HTMLFormElement;
   if (tag === "INPUT" && globalThis.HTMLInputElement
-      && _domParse("namespace_uri", nid) === "http://www.w3.org/1999/xhtml"
-      && _domParse("local_name", nid) === "input") return globalThis.HTMLInputElement;
+      && (canonicalHTML || namespace === "http://www.w3.org/1999/xhtml"
+        && localName === "input")) return globalThis.HTMLInputElement;
   if (tag === "TEXTAREA" && globalThis.HTMLTextAreaElement) return globalThis.HTMLTextAreaElement;
   if (tag === "META" && globalThis.HTMLMetaElement
-      && _domParse("namespace_uri", nid) === "http://www.w3.org/1999/xhtml"
-      && _domParse("local_name", nid) === "meta") return globalThis.HTMLMetaElement;
+      && (canonicalHTML || namespace === "http://www.w3.org/1999/xhtml"
+        && localName === "meta")) return globalThis.HTMLMetaElement;
   if ((tag === "OL" || tag === "LI")
-      && _domParse("namespace_uri", nid) === "http://www.w3.org/1999/xhtml") {
-    const localName = _domParse("local_name", nid);
-    if (localName === "ol") return HTMLOListElement;
-    if (localName === "li") return HTMLLIElement;
+      && namespace === "http://www.w3.org/1999/xhtml") {
+    const local = canonicalHTML ? tag.toLowerCase() : localName;
+    if (local === "ol") return HTMLOListElement;
+    if (local === "li") return HTMLLIElement;
   }
   // Only HTML slots take part in slot assignment; a foreign-namespace "SLOT"
   // (createElementNS + cloneNode lands here) stays a plain Element.
   if (tag === "SLOT" && globalThis.HTMLSlotElement
-      && _domParse("namespace_uri", nid) === "http://www.w3.org/1999/xhtml") {
+      && namespace === "http://www.w3.org/1999/xhtml") {
     return globalThis.HTMLSlotElement;
   }
   if (tag === "IFRAME" && globalThis.HTMLIFrameElement
-      && _domParse("namespace_uri", nid) === "http://www.w3.org/1999/xhtml") {
+      && namespace === "http://www.w3.org/1999/xhtml") {
     return globalThis.HTMLIFrameElement;
   }
   if (tag === "IMG") return HTMLImageElement;
@@ -7800,8 +7991,8 @@ const _elementClassFor = (function _elementClassFor(nid) {
   if (tag === "VIDEO") return HTMLVideoElement;
   if (tag === "TRACK") return HTMLTrackElement;
   const additional = _additionalHtmlElementClasses[tag];
-  if (additional && _domParse("namespace_uri", nid) === "http://www.w3.org/1999/xhtml"
-      && _domParse("local_name", nid) === tag.toLowerCase()) return additional;
+  if (additional && (canonicalHTML || namespace === "http://www.w3.org/1999/xhtml"
+      && localName === tag.toLowerCase())) return additional;
   return Element;
 });
 const _elementClassForKnownName = (function _elementClassForKnownName(namespace, localName) {
@@ -7905,7 +8096,9 @@ function __locationNavigate(url, replace) {
     globalThis.__obscuraNavigateToFragment(target, replace);
     return;
   }
-  globalThis.__virtualUrl = r;
+  // Location keeps describing the current document until the new one
+  // commits (Chrome reads the old URL right after `location.href = x`), so a
+  // navigation that fails never leaves location on a URL that did not load.
   __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId);
 }
 // Location setters (HTML spec): change one component of a copy of the current
@@ -7943,7 +8136,7 @@ globalThis.location = {
   set port(v) { __locationSetPart('port', v); },
   toString() { return this.href; },
   assign(url) { __locationNavigate(url, false); },
-  reload() { var r = _resolveUrl(this.href); globalThis.__virtualUrl = r; __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId); },
+  reload() { var r = _resolveUrl(this.href); __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId); },
   replace(url) { __locationNavigate(url, true); },
 };
 const _locationObj = globalThis.location;
@@ -7954,6 +8147,30 @@ Object.defineProperty(globalThis, 'location', {
   enumerable: true,
 });
 
+// Window.origin is replaceable and reads the document origin, including
+// inherited about:blank/srcdoc origins, rather than a pending navigation URL.
+const _windowOriginDescriptor = Object.getOwnPropertyDescriptor({
+  get origin() {
+    if (this === globalThis) return _realmOrigin();
+    const get = _documentRealmMember(this, 'windowOrigin');
+    if (get) return get.call(this);
+    throw new TypeError('Illegal invocation');
+  },
+  set origin(value) {
+    if (this !== globalThis) {
+      const set = _documentRealmMember(this, 'setWindowOrigin');
+      if (set) return set.call(this, value);
+      throw new TypeError('Illegal invocation');
+    }
+    Object.defineProperty(this, 'origin', {
+      value, writable: true, enumerable: true, configurable: true,
+    });
+  },
+}, 'origin');
+_markNative(_windowOriginDescriptor.get);
+_markNative(_windowOriginDescriptor.set);
+Object.defineProperty(globalThis, 'origin', _windowOriginDescriptor);
+
 globalThis.window = globalThis;
 globalThis.self = globalThis;
 globalThis.top = globalThis;
@@ -7962,79 +8179,149 @@ globalThis.frames = globalThis;
 globalThis.frameElement = null;
 globalThis.length = 0;
 
+const _eventHandlerValues = new WeakMap();
+// Window lives for the realm; keep its record through snapshot restoration.
+const _windowEventHandlerState = {kind: 'window', values: Object.create(null)};
+const _nativeResolveInlineHandler = Element.prototype._resolveInlineHandler;
+const _nativeElementLocalName = Object.getOwnPropertyDescriptor(Element.prototype, 'localName').get;
+function _eventHandlerState(receiver, kind) {
+  const existing = receiver === globalThis ? _windowEventHandlerState : _eventHandlerValues.get(receiver);
+  if (existing) {
+    if (existing.kind !== kind) throw new TypeError('Illegal invocation');
+    return existing.values;
+  }
+  const valid = kind === 'window' ? receiver === globalThis
+    : kind === 'document' ? _documentRootState(_documentInstances, receiver) !== undefined
+    : receiver && _nodeCacheGet(receiver._nid) === receiver && +_dom('node_type', receiver._nid) === 1;
+  if (!valid) return null;
+  const values = Object.create(null);
+  _eventHandlerValues.set(receiver, {kind, values});
+  return values;
+}
+function _eventHandlerValue(receiver, name, kind, values) {
+  if (values && name in values) return values[name];
+  if (kind === 'window' && name === 'onload') {
+    const body = _windowReflectingBodyElement();
+    return body ? _nativeResolveInlineHandler.call(body, name) : null;
+  }
+  return kind === 'element' ? _nativeResolveInlineHandler.call(receiver, name) : null;
+}
+function _nativeEventHandler(receiver, name) {
+  const state = receiver === globalThis ? _windowEventHandlerState : _eventHandlerValues.get(receiver);
+  const kind = state ? state.kind
+    : typeof receiver._resolveInlineHandler === 'function' ? 'element'
+    : receiver === globalThis ? 'window' : 'document';
+  // Body load handlers belong to Window, not to a load dispatched on Body.
+  if (kind === 'element' && name === 'onload' && _isWindowReflectingBodyElement(receiver)) return null;
+  return _eventHandlerValue(receiver, name, kind, state?.values);
+}
+function _eventHandlerGet(name, kind) {
+  const values = _eventHandlerState(this, kind);
+  if (!values) {
+    const get = this && _documentRealmMember(this, 'getEventHandler');
+    if (get) return get.call(this, name, kind);
+    throw new TypeError('Illegal invocation');
+  }
+  if (kind === 'element' && name === 'onload' && _isWindowReflectingBodyElement(this)) {
+    return _eventHandlerGet.call(globalThis, name, 'window');
+  }
+  return _eventHandlerValue(this, name, kind, values);
+}
+function _eventHandlerSet(name, kind, value) {
+  const values = _eventHandlerState(this, kind);
+  if (!values) {
+    const set = this && _documentRealmMember(this, 'setEventHandler');
+    if (set) return set.call(this, name, kind, value);
+    throw new TypeError('Illegal invocation');
+  }
+  if (kind === 'element' && name === 'onload' && _isWindowReflectingBodyElement(this)) {
+    return _eventHandlerSet.call(globalThis, name, 'window', value);
+  }
+  return values[name] = value !== null && (typeof value === 'object' || typeof value === 'function') ? value : null;
+}
+function _eventHandlerAttributeChanged(element, name) {
+  if (!name.startsWith('on')) return;
+  const state = _eventHandlerValues.get(element);
+  if (state) delete state.values[name];
+  if (element.__inlineHandlerCache) delete element.__inlineHandlerCache[name];
+  if (name === 'onload' && _isWindowReflectingBodyElement(element)) {
+    delete _windowEventHandlerState.values.onload;
+  }
+}
+
 // HTML spec exposes on* event handler IDL attributes via the GlobalEventHandlers
 // mixin on Window, Document, and HTMLElement. Libraries feature-detect the modern
 // event path through these: jQuery checks `("on" + ev) in window`, and React
 // decides whether the `input` event is supported via `("oninput" in document)`.
 // When that check fails React falls back to a legacy change-detection path that
 // never fires onChange for controlled inputs (issue #324). Initialising these to
-// null on all three targets makes the checks match real browsers. On Document and
-// Element they are non-enumerable so they don't surface in `for..in` over nodes.
-for (const _ev of [
-  "abort","beforeprint","beforeunload","blur","cancel","canplay","canplaythrough",
-  "change","click","close","contextmenu","cuechange","dblclick","drag","dragend",
-  "dragenter","dragleave","dragover","dragstart","drop","durationchange","emptied",
-  "ended","error","focus","focusin","focusout","formdata","gotpointercapture",
-  "hashchange","input","invalid","keydown","keypress","keyup","languagechange",
-  "load","loadeddata","loadedmetadata","loadstart","lostpointercapture","message",
-  "mousedown","mouseenter","mouseleave","mousemove","mouseout","mouseover","mouseup",
-  "offline","online","pagehide","pageshow","paste","pause","play","playing",
-  "pointercancel","pointerdown","pointerenter","pointerleave","pointermove",
-  "pointerout","pointerover","pointerup","popstate","progress","ratechange",
-  "rejectionhandled","reset","resize","scroll","seeked","seeking","select",
-  "stalled","storage","submit","suspend","timeupdate","toggle","unhandledrejection",
-  "unload","volumechange","waiting","wheel",
+// null on all three targets makes the checks match real browsers. Accessors
+// also let instrumentation wrap assignments through the original IDL setter.
+const _globalEventHandlerNames = [
+  "abort","animationcancel","animationend","animationiteration","animationstart","auxclick",
+  "beforeinput","beforematch","beforeprint","beforetoggle","beforeunload","beforexrselect","blur",
+  "cancel","canplay","canplaythrough","change","click","close","command",
+  "contentvisibilityautostatechange","contextlost","contextmenu","contextrestored","cuechange",
+  "dblclick","drag","dragend","dragenter","dragleave","dragover","dragstart","drop",
+  "durationchange","emptied","ended","error","focus","focusin","focusout","formdata",
+  "gotpointercapture","hashchange","input","invalid","keydown","keypress","keyup","languagechange",
+  "load","loadeddata","loadedmetadata","loadstart","lostpointercapture","message","mousedown",
+  "mouseenter","mouseleave","mousemove","mouseout","mouseover","mouseup","mousewheel","offline",
+  "online","pagehide","pageshow","paste","pause","play","playing","pointercancel","pointerdown",
+  "pointerenter","pointerleave","pointermove","pointerout","pointerover","pointerrawupdate",
+  "pointerup","popstate","progress","ratechange","rejectionhandled","reset","resize","scroll",
+  "scrollend","scrollsnapchange","scrollsnapchanging","search","securitypolicyviolation","seeked",
+  "seeking","select","selectionchange","selectstart","slotchange","stalled","storage","submit",
+  "suspend","timeupdate","toggle","transitioncancel","transitionend","transitionrun",
+  "transitionstart","unhandledrejection","unload","volumechange","waiting","webkitanimationend",
+  "webkitanimationiteration","webkitanimationstart","webkittransitionend","wheel",
+];
+for (const [_proto, _kind, _names] of [
+  [Element.prototype, 'element', [..._globalEventHandlerNames,
+    "beforecopy","beforecut","beforepaste","copy","cut","fullscreenchange","fullscreenerror",
+    "webkitfullscreenchange","webkitfullscreenerror",
+  ]],
+  [Document.prototype, 'document', [..._globalEventHandlerNames,
+    "beforecopy","beforecut","beforepaste","copy","cut","freeze","fullscreenchange",
+    "fullscreenerror","pointerlockchange","pointerlockerror","prerenderingchange",
+    "readystatechange","resume","visibilitychange","webkitfullscreenchange","webkitfullscreenerror",
+  ]],
+  [globalThis, 'window', [..._globalEventHandlerNames,
+    "afterprint","appinstalled","beforeinstallprompt","devicemotion","deviceorientation",
+    "deviceorientationabsolute","gamepadconnected","gamepaddisconnected","messageerror",
+    "pagereveal","pageswap",
+  ]],
+  [HTMLMediaElement.prototype, 'element', ['encrypted', 'waitingforkey']],
+  [HTMLVideoElement.prototype, 'element', ['enterpictureinpicture', 'leavepictureinpicture']],
 ]) {
-  const _on = "on" + _ev;
-  if (!(_on in globalThis)) globalThis[_on] = null;
-  for (const _proto of [Document.prototype, Element.prototype]) {
-    if (!(_on in _proto)) {
-      Object.defineProperty(_proto, _on, { value: null, writable: true, configurable: true, enumerable: false });
+  for (const _ev of _names) {
+    const _on = "on" + _ev;
+    if (_kind === 'window' || !(_on in _proto)) {
+      const initial = _kind === 'window' ? _proto[_on] : null;
+      const descriptor = Object.getOwnPropertyDescriptor({
+        get [_on]() {
+          const state = this === globalThis ? _windowEventHandlerState : _eventHandlerValues.get(this);
+          if (_on !== 'onload' && state?.kind === _kind && _on in state.values) return state.values[_on];
+          return _eventHandlerGet.call(this, _on, _kind);
+        },
+        set [_on](value) { _eventHandlerSet.call(this, _on, _kind, value); },
+      }, _on);
+      _markNative(descriptor.get);
+      _markNative(descriptor.set);
+      Object.defineProperty(_proto, _on, descriptor);
+      if (initial != null) _eventHandlerSet.call(_proto, _on, _kind, initial);
     }
   }
 }
 
-let _windowOnloadOverrideSet = false;
-let _windowOnloadOverride = null;
 function _windowReflectingBodyElement() {
   const document = globalThis.document;
   return document && (document.body || document.querySelector('frameset'));
 }
 function _isWindowReflectingBodyElement(element) {
-  return element === _windowReflectingBodyElement();
+  const name = _nativeElementLocalName.call(element);
+  return (name === 'body' || name === 'frameset') && element === _windowReflectingBodyElement();
 }
-Object.defineProperty(globalThis, 'onload', {
-  get() {
-    if (_windowOnloadOverrideSet) return _windowOnloadOverride;
-    const body = _windowReflectingBodyElement();
-    return body && body._resolveInlineHandler
-      ? body._resolveInlineHandler('onload')
-      : null;
-  },
-  set(value) {
-    _windowOnloadOverrideSet = true;
-    _windowOnloadOverride = typeof value === 'function' ? value : null;
-  },
-  configurable: true,
-  enumerable: true,
-});
-Object.defineProperty(Element.prototype, 'onload', {
-  get() {
-    if (_isWindowReflectingBodyElement(this)) {
-      return globalThis.onload;
-    }
-    return this.__onload || null;
-  },
-  set(value) {
-    if (_isWindowReflectingBodyElement(this)) {
-      globalThis.onload = value;
-      return;
-    }
-    this.__onload = typeof value === 'function' ? value : null;
-  },
-  configurable: true,
-  enumerable: false,
-});
 
 globalThis.Window = globalThis.Window || function Window() {};
 Object.defineProperty(globalThis.Window, Symbol.hasInstance, {
@@ -8057,7 +8344,7 @@ Object.defineProperty(globalThis, 'constructor', {
 // Remove the static _iframeRegistry and replace with dynamic getters.
 Object.defineProperty(globalThis, 'length', {
   get() {
-    return document.querySelectorAll('iframe').length;
+    return __obscuraCore.ops.op_frame_relation(_realmContextId, 0, 0, '');
   },
   configurable: true,
   enumerable: true
@@ -8067,11 +8354,8 @@ Object.defineProperty(globalThis, 'length', {
 for (let i = 0; i < 50; i++) {
   Object.defineProperty(globalThis, i, {
     get() {
-      const iframes = document.querySelectorAll('iframe');
-      if (i < iframes.length) {
-        return iframes[i].contentWindow;
-      }
-      return undefined;
+      const id = __obscuraCore.ops.op_frame_relation(_realmContextId, 2, i, '');
+      return id < 0 ? undefined : _windowForContext(id);
     },
     configurable: true,
     enumerable: false
@@ -8180,6 +8464,7 @@ class NetworkInformation {
     if (listeners) this._listeners[type] = listeners.filter((item) => item !== listener);
   }
   dispatchEvent(event) {
+    _demoteAuthorEvent(event);
     if (!event || !event.type) return true;
     for (const listener of this._listeners[event.type] || []) {
       try { listener.call(this, event); } catch (error) { console.error(error); }
@@ -8275,7 +8560,7 @@ globalThis.navigator = {
     },
     toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; },
   },
-  serviceWorker: { ready: Promise.resolve(), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(){return true;} },
+  serviceWorker: { ready: Promise.resolve(), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
   mediaDevices: {
     enumerateDevices() {
       return Promise.resolve([
@@ -8447,7 +8732,7 @@ class Screen {
     this._availW = availW === undefined ? w : availW;
     this._availH = availH === undefined ? h - 40 : availH;
     this.colorDepth = 24; this.pixelDepth = 24; this.availTop = 0; this.availLeft = 0;
-    this.orientation = {type:'landscape-primary',angle:0,addEventListener(){},removeEventListener(){},dispatchEvent(){return true;}};
+    this.orientation = {type:'landscape-primary',angle:0,addEventListener(){},removeEventListener(){},dispatchEvent(event){_demoteAuthorEvent(event);return true;}};
   }
   get width() { return this._w; }
   get height() { return this._h; }
@@ -8756,7 +9041,7 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
     cleanup();
     throw new TypeError('Failed to fetch: ' + (parsed.corsError || 'CORS error'));
   }
-  const respType = parsed.status === 0 || parsed.opaque ? "opaque" : "basic";
+  const respType = parsed.status === 0 || parsed.opaque ? "opaque" : (parsed.cors ? "cors" : "basic");
   const exposeRedirectMetadata = respType !== "opaque" && fetchRedirect === "follow";
   const responseBody = respType === "opaque"
     ? null
@@ -8819,6 +9104,7 @@ class XMLHttpRequestEventTarget {
     }
   }
   dispatchEvent(event) {
+    _demoteAuthorEvent(event);
     if (!event || !event.type) return false;
     const ev = (typeof event === 'object') ? event : { type: event };
     ev.target = ev.target || this;
@@ -9024,6 +9310,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   // Per WHATWG DOM spec, required by zone.js which patches XHR via
   // Object.getOwnPropertyDescriptor on XMLHttpRequestEventTarget.prototype.
   dispatchEvent(event) {
+    _demoteAuthorEvent(event);
     if (!event || !event.type) return false;
     const ev = (typeof event === 'object') ? event : { type: event };
     ev.target = ev.target || this;
@@ -10092,10 +10379,6 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
           return r.width != null ? `${r.width}px` : null;
         case 'height': case 'block-size':
           return r.height != null ? `${r.height}px` : null;
-        case 'left': return r.left != null ? `${r.left}px` : null;
-        case 'top': return r.top != null ? `${r.top}px` : null;
-        case 'right': return r.right != null ? `${r.right}px` : null;
-        case 'bottom': return r.bottom != null ? `${r.bottom}px` : null;
         case 'client-width': case 'offset-width':
           return r.width != null ? `${r.width}px` : null;
         case 'client-height': case 'offset-height':
@@ -10108,6 +10391,7 @@ globalThis.getComputedStyle = (el, pseudo = '') => {
   const defaultsKebab = {
     display: 'block', visibility: 'visible', opacity: '1',
     position: 'static', overflow: 'visible',
+    top: 'auto', right: 'auto', bottom: 'auto', left: 'auto',
     transform: 'none', 'transform-origin': '0px 0px',
     transition: 'none', animation: 'none',
     float: 'none', clear: 'none',
@@ -11206,8 +11490,18 @@ function _isValidCustomElementName(name) {
   // PotentialCustomElementName (approx): lowercase start, a hyphen, no uppercase.
   return /^[a-z][a-z0-9._\u00b7\u00c0-\uffff-]*-[a-z0-9._\u00b7\u00c0-\uffff-]*$/.test(name);
 }
+// Read once at define time, as the spec does, and only when the class has an
+// attributeChangedCallback.
+function _observedAttributesOf(cls) {
+  if (typeof cls.prototype?.attributeChangedCallback !== 'function') return null;
+  const list = cls.observedAttributes;
+  if (list == null) return null;
+  const names = new Set();
+  for (const name of list) names.add(String(name));
+  return names.size ? names : null;
+}
 class CustomElementRegistry {
-  constructor() { this._registry = new Map(); this._byCtor = new Map(); this._whenDefinedResolvers = new Map(); this._defining = false; }
+  constructor() { this._registry = new Map(); this._byCtor = new Map(); this._observedAttributes = new Map(); this._whenDefinedResolvers = new Map(); this._defining = false; }
   define(name, cls, opts) {
     if (!_isConstructorCE(cls)) throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not a constructor.");
     if (!_isValidCustomElementName(name)) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': \"" + name + "\" is not a valid custom element name", "SyntaxError");
@@ -11215,7 +11509,12 @@ class CustomElementRegistry {
     if (this._registry.has(name)) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': the name \"" + name + "\" has already been used with this registry", "NotSupportedError");
     if (this._byCtor.has(cls)) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': the constructor has already been used with this registry", "NotSupportedError");
     this._defining = true;
-    try { this._byCtor.set(cls, name); this._defineInner(name, cls, opts); } finally { this._defining = false; }
+    try {
+      const observed = _observedAttributesOf(cls);
+      this._byCtor.set(cls, name);
+      if (observed) this._observedAttributes.set(name, observed);
+      this._defineInner(name, cls, opts);
+    } finally { this._defining = false; }
   }
   _defineInner(name, cls, opts) {
     this._registry.set(name, cls);
@@ -11254,9 +11553,15 @@ class CustomElementRegistry {
       if (constructed !== el) {
         throw new TypeError("Custom element constructor did not produce the element being upgraded");
       }
-      if (typeof el.connectedCallback === 'function' && globalThis.document?.contains?.(el)) {
-        try { el.connectedCallback(); } catch (e) {}
+      const observed = this._observedAttributes.get(el.localName);
+      if (observed) {
+        for (const attr of Array.from(el.attributes)) {
+          if (observed.has(attr.localName)) {
+            _customElementCallback(el, 'attributeChangedCallback', [attr.localName, null, attr.value, attr.namespaceURI]);
+          }
+        }
       }
+      if (el.isConnected) _customElementCallback(el, 'connectedCallback');
     } catch (e) {
       el.__customUpgradeFailed = true;
     }
@@ -11757,19 +12062,19 @@ globalThis.DOMException = (function () {
   }
   return DOMException;
 })();
-// Per the UI Events spec, only events the user agent dispatches (real or
-// automation-synthesized input) are trusted; events page script builds with
-// `new Event(...)` must report isTrusted === false (issue #303). Returning true
-// for everything is a trivial bot-detection tell. Trusted events are tracked in
-// a closure-private WeakSet so page JS can neither read nor forge the flag.
-// obscura's CDP input pipeline marks its synthetic events via the
-// non-enumerable __obscura_markTrusted helper.
-const _trustedEvents = new WeakSet();
+// Browser-generated events are trusted (issue #303); authored dispatch clears trust.
+// The private ops handoff shares weak event registries with child realms.
+__obscuraCore.ops.__obscura_eventTrust = new WeakSet();
+__obscuraCore.ops.__obscura_activeEvents = new WeakSet();
+const _eventSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
+const _eventSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
+const _eventSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
+globalThis.__obscura_dispatchDomEvent = _dispatchDomEvent;
 let _hasStickyActivation = false;
 globalThis.__obscura_markTrusted = function(ev) {
   try {
     if (ev) {
-      _trustedEvents.add(ev);
+      _eventSetAdd(__obscuraCore.ops.__obscura_eventTrust, ev);
       if ((ev.type === 'keydown' && ev.key !== 'Escape') || ev.type === 'mousedown'
           || (ev.type === 'pointerdown' && ev.pointerType === 'mouse')
           || (ev.type === 'pointerup' && ev.pointerType !== 'mouse') || ev.type === 'touchend') {
@@ -11843,14 +12148,15 @@ function _emptyFileList() { return _makeFileList([]); }
 // Rust side. Real File objects (backed by the bytes) are created so page code can
 // read them via FileReader or upload them via fetch/FormData, then input+change
 // fire as a genuine selection would (issue #359).
-globalThis.__obscura_setInputFiles = function(el, specs) {
-  const files = (specs || []).map((s) => {
-    let bytes;
-    try {
-      const bin = atob(s.b64 || "");
-      bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    } catch (_e) { bytes = new Uint8Array(0); }
+globalThis.__obscura_setInputFiles = function(el, specs, validateOnly = false) {
+  if (!el || _cache.get(el._nid) !== el || !(el instanceof HTMLInputElement)
+      || (el.getAttribute('type') || '').toLowerCase() !== 'file') return false;
+  if (validateOnly) return true;
+  const selected = el.hasAttribute('multiple') ? (specs || []) : (specs || []).slice(0, 1);
+  const files = selected.map((s) => {
+    const bin = atob(s.b64 || "");
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return new File([bytes], s.name || "", { type: s.type || "" });
   });
   el._files = _makeFileList(files);
@@ -11859,14 +12165,21 @@ globalThis.__obscura_setInputFiles = function(el, specs) {
   // trusted events; upload flows that gate their change handler on
   // event.isTrusted (common in frameworks and anti-bot code) ignore untrusted
   // ones, which would silently break the exact case this feature targets.
-  try { el.dispatchEvent(globalThis.__obscura_markTrusted(new Event("input", { bubbles: true }))); } catch (_e) {}
-  try { el.dispatchEvent(globalThis.__obscura_markTrusted(new Event("change", { bubbles: true }))); } catch (_e) {}
+  _dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("input", { bubbles: true })));
+  _dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("change", { bubbles: true })));
+  return true;
 };
 globalThis.Event = class Event {
   constructor(t,o={}) { if (arguments.length < 1) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present."); this.type=String(t);this.bubbles=!!o.bubbles;this.cancelable=!!o.cancelable;this.composed=!!o.composed;this.defaultPrevented=false;this.target=null;this.currentTarget=null;this.eventPhase=0;this.timeStamp=performance.now();this._dispatching=false;this._propagationStopped=false;this._immediatePropagationStopped=false; }
-  get isTrusted() { return _trustedEvents.has(this); }
+  get isTrusted() { return _eventSetHas(__obscuraCore.ops.__obscura_eventTrust, this); }
   preventDefault() { if (this.cancelable) this.defaultPrevented=true; } stopPropagation(){ this._propagationStopped=true; } stopImmediatePropagation(){ this._propagationStopped=true; this._immediatePropagationStopped=true; }
-  initEvent(type,bubbles,cancelable) { if (arguments.length < 1) throw new TypeError("Failed to execute 'initEvent' on 'Event': 1 argument required, but only 0 present."); this.type=String(type);this.bubbles=!!bubbles;this.cancelable=!!cancelable;this.defaultPrevented=false;this._propagationStopped=false;this._immediatePropagationStopped=false; }
+  initEvent(type,bubbles,cancelable) {
+    if (arguments.length < 1) throw new TypeError("Failed to execute 'initEvent' on 'Event': 1 argument required, but only 0 present.");
+    type = String(type);
+    if (this._dispatching || _eventSetHas(__obscuraCore.ops.__obscura_activeEvents, this)) return;
+    _eventSetDelete(__obscuraCore.ops.__obscura_eventTrust, this);
+    this.type=type;this.bubbles=!!bubbles;this.cancelable=!!cancelable;this.defaultPrevented=false;this._propagationStopped=false;this._immediatePropagationStopped=false;
+  }
   composedPath() {
     if (!this.target) return [];
     const path = [];
@@ -11876,6 +12189,14 @@ globalThis.Event = class Event {
     return path;
   }
 };
+
+// Browser resource completion must not call author-replaced constructors or dispatchEvent.
+const _BrowserEvent = Event;
+function _fireResourceEvent(target, type) {
+  const event = new _BrowserEvent(type);
+  _eventSetAdd(__obscuraCore.ops.__obscura_eventTrust, event);
+  return _dispatchDomEvent(target, event);
+}
 
 const _beforeUnloadValues = new WeakMap();
 globalThis.BeforeUnloadEvent = class BeforeUnloadEvent extends Event {
@@ -11894,7 +12215,7 @@ globalThis.__obscura_fireBeforeUnload = function() {
   _beforeUnloadValues.set(event, '');
   Object.setPrototypeOf(event, BeforeUnloadEvent.prototype);
   globalThis.__obscura_markTrusted(event);
-  const allowed = globalThis.dispatchEvent(event);
+  const allowed = _eventTargetDispatch(globalThis, event);
   return _hasStickyActivation && (!allowed || event.returnValue !== '');
 };
 _markNative(BeforeUnloadEvent);
@@ -12224,10 +12545,13 @@ let _createDependentAbortSignal;
     state.sources.clear();
     dependentsFinalizer.unregister(state.ref);
     state.dependents.clear();
-    const evt = typeof Event === "function" ? new Event("abort") : { type: "abort" };
-    _trustedEvents.add(evt);
+    const evt = new _BrowserEvent("abort");
+    _eventSetAdd(__obscuraCore.ops.__obscura_eventTrust, evt);
     try { evt.target = signal; evt.currentTarget = signal; } catch (_) {}
-    emit(signal, evt);
+    // Abort listeners can freeze the event; delivery state must remain private.
+    _eventSetAdd(__obscuraCore.ops.__obscura_activeEvents, evt);
+    try { emit(signal, evt); }
+    finally { _eventSetDelete(__obscuraCore.ops.__obscura_activeEvents, evt); }
   }
   function fire(signal, reason) {
     const state = _abortSignalState(signal);
@@ -12279,6 +12603,7 @@ let _createDependentAbortSignal;
       _retainObservedSignal(this);
     }
     dispatchEvent(evt) {
+      _demoteAuthorEvent(evt);
       if (evt && evt.type === "abort") emit(this, evt);
       return true;
     }
@@ -12580,6 +12905,12 @@ const _checkXmlWellFormed = (html) => {
 // "well-formed" whenever the scan is ambiguous, so valid XML is never falsely
 // flagged. Quoted attribute regions, comments, CDATA, PIs and the doctype are
 // skipped; a literal '<' in text (invalid in XML) reads as a bad tag.
+// Pages replace String.prototype.startsWith with polyfills that ignore the
+// position argument (`this.substr(0, a.length) === a`; iasWorld county sites
+// ship one). Every `startsWith(x, i)` below then tested the start of the
+// input, so any XML beginning with `<?xml` read as a parse error.
+const _startsWithAt = Function.prototype.call.bind(String.prototype.startsWith);
+
 function _xmlWellFormed(src) {
   const s = String(src);
   const stack = [];
@@ -12590,10 +12921,10 @@ function _xmlWellFormed(src) {
     const lt = s.indexOf('<', i);
     if (lt === -1) break;
     i = lt;
-    if (s.startsWith('<!--', i)) { const e = s.indexOf('-->', i + 4); if (e === -1) return false; i = e + 3; continue; }
-    if (s.startsWith('<![CDATA[', i)) { const e = s.indexOf(']]>', i + 9); if (e === -1) return false; i = e + 3; continue; }
-    if (s.startsWith('<?', i)) { const e = s.indexOf('?>', i + 2); if (e === -1) return false; i = e + 2; continue; }
-    if (s.startsWith('<!', i)) { const e = s.indexOf('>', i + 2); if (e === -1) return false; i = e + 1; continue; }
+    if (_startsWithAt(s, '<!--', i)) { const e = s.indexOf('-->', i + 4); if (e === -1) return false; i = e + 3; continue; }
+    if (_startsWithAt(s, '<![CDATA[', i)) { const e = s.indexOf(']]>', i + 9); if (e === -1) return false; i = e + 3; continue; }
+    if (_startsWithAt(s, '<?', i)) { const e = s.indexOf('?>', i + 2); if (e === -1) return false; i = e + 2; continue; }
+    if (_startsWithAt(s, '<!', i)) { const e = s.indexOf('>', i + 2); if (e === -1) return false; i = e + 1; continue; }
     // A start/end/self-closing tag: find its '>' while skipping quoted regions.
     let j = i + 1, quote = null;
     while (j < n) {
@@ -12628,6 +12959,10 @@ function _xmlWellFormed(src) {
 const _escapeXmlErrorText = (text) =>
   String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+const _parserCreateElementNS = Function.prototype.call.bind(Document.prototype.createElementNS);
+const _parserCreateText = Function.prototype.call.bind(Document.prototype.createTextNode);
+const _parserAppend = Function.prototype.call.bind(Node.prototype.appendChild);
+
 globalThis.DOMParser = class DOMParser {
   parseFromString(source, mimeType) {
     const html = String(source ?? "");
@@ -12639,7 +12974,6 @@ globalThis.DOMParser = class DOMParser {
       doc._documentCompatMode = _dom("parse_html_document", doc._nid, html);
       return doc;
     }
-    const root = document.createElement("html");
 
     // For XML mime types, surface a <parsererror> on clearly-malformed input so
     // error-detection code (doc.querySelector('parsererror')) works, matching
@@ -12657,20 +12991,19 @@ globalThis.DOMParser = class DOMParser {
     const xmlError = isXml ? _checkXmlWellFormed(html) : null;
     const isParserError = isXml && (!_xmlWellFormed(html) || !xmlError.wellFormed);
     if (isParserError) {
-      const detail = (xmlError && xmlError.error) || 'error while parsing XML';
-      try {
-        root.innerHTML =
-          '<parsererror xmlns="http://www.w3.org/1999/xhtml">This page contains the following errors:<div>' +
-          _escapeXmlErrorText(detail) +
-          '</div></parsererror>';
-      } catch (e) { /* ignore */ }
-    } else {
-      // innerHTML parses children via html5ever fragment-parsing rules. Most
-      // HTML inputs start with `<!DOCTYPE>` / `<html>` / `<head>` etc.; the
-      // fragment parser strips the outer `<html>` and emits its head+body
-      // children, which is what callers want.
-      try { root.innerHTML = html; } catch (e) { /* leave empty on parse error */ }
+      const doc = _createDetachedDocument(mimeType, true);
+      doc._documentURL = parserURL;
+      const report = _parserCreateElementNS(doc, "http://www.mozilla.org/newlayout/xml/parsererror.xml", "parsererror");
+      _parserAppend(report, _parserCreateText(doc, "This page contains the following errors:"));
+      const detail = _parserCreateElementNS(doc, "http://www.w3.org/1999/xhtml", "div");
+      _parserAppend(detail, _parserCreateText(doc, (xmlError && xmlError.error) || 'error while parsing XML'));
+      _parserAppend(report, detail);
+      _parserAppend(doc, report);
+      return doc;
     }
+    // shortcut: valid XML still uses HTML fragments; replace this with a native XML parser.
+    const root = document.createElement("html");
+    try { root.innerHTML = html; } catch (e) { /* leave empty on parse error */ }
 
     // Helper: depth-first walk to find an element by predicate.
     const walk = (node, pred) => {
@@ -12692,14 +13025,9 @@ globalThis.DOMParser = class DOMParser {
       nodeType: 9,
       queryCommandSupported: Document.prototype.queryCommandSupported,
       contentType: isXml ? (mimeType || "application/xml") : "text/html",
-      get documentElement() {
-        // For XML parsererror docs, return the <parsererror> child, not the
-        // <html> wrapper, matching Chrome's behavior.
-        if (isParserError) return root.firstElementChild;
-        return root;
-      },
-      get body() { return findByTagName("BODY"); },
-      get head() { return findByTagName("HEAD"); },
+      get documentElement() { return _documentPart(this, 'documentElement', 'document_element'); },
+      get body() { return _documentPart(this, 'body', 'document_body'); },
+      get head() { return _documentPart(this, 'head', 'document_head'); },
       get title() {
         const t = findByTagName("TITLE");
         return t ? (t.textContent || "").replace(/[\t\n\f\r ]+/g, " ").trim() : "";
@@ -12790,12 +13118,12 @@ globalThis.DOMParser = class DOMParser {
         return Node.prototype.cloneNode.call(this, deep);
       },
       contains(n) { return root.contains ? root.contains(n) : false; },
-      addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+      addEventListener() {}, removeEventListener() {}, dispatchEvent(event) { _demoteAuthorEvent(event); return true; },
     };
     // The parsed tree belongs to this document, not the main one.
     _registerForeignDocument();
     _stampNodeDocument(root, docNode);
-    _documentInstances.add(docNode);
+    _setDocumentRootState(_documentInstances, docNode, { nid:root._nid, element:true });
     return docNode;
   }
 };
@@ -13175,7 +13503,7 @@ Object.defineProperty(Document.prototype, 'fonts', {
     _set.status = 'loaded';
     _set.addEventListener = () => {};
     _set.removeEventListener = () => {};
-    _set.dispatchEvent = () => true;
+    _set.dispatchEvent = (event) => { _demoteAuthorEvent(event); return true; };
     return _set;
   },
   configurable: true,
@@ -13387,9 +13715,10 @@ Object.defineProperty(Storage.prototype, 'length', {
 });
 
 const _mkStore = (local) => {
-  const target = Object.create(Storage.prototype);
+  const prototype = Storage.prototype;
+  const target = Object.create(prototype);
   const slot = { local: !!local };
-  const isReal = (p) => p === 'constructor' || (p in Storage.prototype);
+  const isReal = (p) => p === 'constructor' || (p in prototype);
   const proxy = new Proxy(target, {
     get(t, p, recv) { if (typeof p === 'symbol' || isReal(p)) return Reflect.get(t, p, recv); const v = t.getItem(p); return v === null ? undefined : v; },
     set(t, p, v, recv) { if (typeof p === 'symbol' || isReal(p)) return Reflect.set(t, p, v, recv); t.setItem(p, v); return true; },
@@ -13453,6 +13782,12 @@ globalThis.atob = globalThis.atob || ((s) => {
 (() => {
   const stack = [{state: null, url: undefined}]; // initial entry; url=undefined means "use document URL"
   let idx = 0;
+  let dirty = false;
+  let syncedLength = 1;
+  let truncateForward = false;
+  let changedStart = Infinity;
+  let changedEnd = 0;
+  const setPrototypeOf = Object.setPrototypeOf;
   // The page owns the tab's session history. `stack` covers only this
   // document's entries; entries before it and after the current one come
   // from the page, and a push drops the forward ones as the page will.
@@ -13463,18 +13798,19 @@ globalThis.atob = globalThis.atob || ((s) => {
         .split(",").map(Number);
       if (length > 0) {
         return {start, current, before: start,
-          after: forwardCleared ? 0 : Math.max(0, length - 1 - current)};
+          after: forwardCleared ? 0 : Math.max(0, length - start - stack.length)};
       }
     } catch (e) {}
     return {start: 0, current: 0, before: 0, after: 0};
   };
   const historyToken = Symbol("History");
   const resolveHistoryUrl = (url, method) => {
+    // A Location setter can preview a destination before the document commits.
+    const base = stack[idx].url ?? (_domParse("document_url") || "about:blank");
     // A missing url (pushState/replaceState called with < 3 args) keeps the
     // current document URL per the HTML spec; capture it so the entry does not
     // reset location back to the original document URL.
-    if (url === null || url === undefined) return __currentUrl();
-    const base = __currentUrl();
+    if (url === null || url === undefined) return base;
     let target;
     try {
       target = new URL(String(url), base);
@@ -13501,12 +13837,21 @@ globalThis.atob = globalThis.atob || ((s) => {
     }
     return target.href;
   };
-  const applyVirtual = () => {
+  const applyVirtual = (action) => {
     const entry = stack[idx];
     globalThis.__virtualUrl = entry.url ?? null;
     // :target follows the document URL on every history-driven change:
     // fragment navigation, pushState/replaceState, and session traverse.
     globalThis.__obscura_syncTargetFragment?.(globalThis.__virtualUrl || '');
+    dirty = true;
+    if (action !== 'traverse') {
+      if (idx < changedStart) changedStart = idx;
+      if (idx + 1 > changedEnd) changedEnd = idx + 1;
+    }
+    if (action === 'push') {
+      truncateForward = true;
+      if (changedEnd > stack.length) changedEnd = stack.length;
+    }
   };
   // Same-document fragment navigation, reached from the Location setters and
   // `<a href="#x">` activation. Per the HTML spec it adds a history entry
@@ -13524,7 +13869,7 @@ globalThis.atob = globalThis.atob || ((s) => {
         idx = stack.length - 1;
         forwardCleared = true;
       }
-      applyVirtual();
+      applyVirtual(replace ? 'replace' : 'push');
       setTimeout(() => {
         const ev = new HashChangeEvent('hashchange');
         ev.oldURL = prevUrl; ev.newURL = url;
@@ -13570,14 +13915,14 @@ globalThis.atob = globalThis.atob || ((s) => {
       stack.push({state: state ?? null, url: resolved});
       idx = stack.length - 1;
       forwardCleared = true;
-      applyVirtual();
+      applyVirtual('push');
       fireHashChangeIfNeeded(prevUrl);
     }
     replaceState(state, _title, url) {
       const prevUrl = __currentUrl();
       const resolved = resolveHistoryUrl(url, 'replaceState');
       stack[idx] = {state: state ?? null, url: resolved};
-      applyVirtual();
+      applyVirtual('replace');
       fireHashChangeIfNeeded(prevUrl);
     }
     go(n) {
@@ -13586,18 +13931,18 @@ globalThis.atob = globalThis.atob || ((s) => {
       const target = idx + n;
       if (target < 0 || target >= stack.length) {
         // Another document's entry: the page loads it and moves its cursor.
-        const {start, current, before, after} = session();
+        const {start, before, after} = session();
         if (target < 0 && -target <= before) {
           __obscuraCore.ops.op_history_traverse(start + target, _realmFrameId);
         } else if (target >= stack.length && target - (stack.length - 1) <= after) {
-          __obscuraCore.ops.op_history_traverse(current + target - (stack.length - 1), _realmFrameId);
+          __obscuraCore.ops.op_history_traverse(start + target, _realmFrameId);
         }
         return;
       }
       const next = target;
       const prevUrl = __currentUrl();
       idx = next;
-      applyVirtual();
+      applyVirtual('traverse');
       // Real Chrome fires popstate on back/forward with the destination entry's state.
       try {
         const ev = new PopStateEvent('popstate', {state: stack[idx].state});
@@ -13608,6 +13953,39 @@ globalThis.atob = globalThis.atob || ((s) => {
     back() { this.go(-1); }
     forward() { this.go(1); }
   }
+  const traverse = History.prototype.go.bind(null);
+  Object.defineProperty(globalThis, '__obscuraHistory', {
+    writable: false, configurable: false,
+    value: Object.freeze({
+      take() {
+        if (!dirty) return null;
+        const urls = setPrototypeOf([], null);
+        const first = changedEnd ? changedStart : syncedLength;
+        for (let i = first; i < changedEnd; i++) urls[i - first] = stack[i].url ?? _domParse('document_url');
+        const url = stack[idx].url ?? _domParse('document_url');
+        const result = [url, idx, syncedLength, truncateForward, first, urls];
+        syncedLength = stack.length;
+        dirty = false; truncateForward = false;
+        changedStart = Infinity; changedEnd = 0;
+        return result;
+      },
+      traverse(index, url) {
+        const target = index - session().start;
+        if (target < 0 || target >= stack.length || target === idx) return false;
+        if ((stack[target].url ?? _domParse('document_url')) !== url) return false;
+        traverse(target - idx);
+        return true;
+      },
+      reset(url) {
+        const entry = {state: stack[idx].state, url};
+        stack.length = 1; stack[0] = entry; idx = 0;
+        dirty = false; syncedLength = 1;
+        truncateForward = false; forwardCleared = false;
+        changedStart = Infinity; changedEnd = 0;
+        globalThis.__virtualUrl = url;
+      },
+    }),
+  });
   Object.defineProperty(History.prototype, Symbol.toStringTag, {value: "History"});
   Object.defineProperty(globalThis, "History", {
     value: History, writable: true, configurable: true,
@@ -13634,6 +14012,7 @@ globalThis.atob = globalThis.atob || ((s) => {
       if (index >= 0) list.splice(index, 1);
     },
     dispatchEvent(event) {
+      _demoteAuthorEvent(event);
       if (!event || !event.type) return true;
       const list = (listeners[String(event.type)] || []).slice();
       for (const callback of list) {
@@ -14301,10 +14680,9 @@ Object.defineProperties(HTMLInputElement.prototype, {
 });
 globalThis.HTMLButtonElement = Element;
 globalThis.HTMLFormElement = class HTMLFormElement extends Element {
-  get elements() { return HTMLCollection._from(this.querySelectorAll("input, select, textarea, button, fieldset, output, object")); }
+  get elements() { return _formControls(this); }
   get length() { return this.elements.length; }
-  // Inherit submit() from Element.prototype: it dispatches the cancelable
-  // 'submit' event and (if not prevented) builds form data and navigates.
+  // submit() bypasses the submit event; requestSubmit() dispatches it.
   reset() {
     if (!this.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true }))) return;
     for (const f of this.elements) {
@@ -14322,7 +14700,6 @@ globalThis.HTMLFormElement = class HTMLFormElement extends Element {
     }
   }
 };
-globalThis.HTMLSelectElement = Element;
 globalThis.HTMLTextAreaElement = class HTMLTextAreaElement extends Element {
   get readOnly() { return this.hasAttribute('readonly'); }
   set readOnly(v) { if (v) this.setAttribute('readonly', ''); else this.removeAttribute('readonly'); }
@@ -14346,7 +14723,6 @@ globalThis.HTMLLabelElement = Element;
 for (const proto of [HTMLInputElement.prototype, HTMLTextAreaElement.prototype]) {
   Object.defineProperty(proto, 'readOnly', { enumerable: true });
 }
-globalThis.HTMLTableElement = Element;
 // <iframe> needs its own brand: with `HTMLIFrameElement = Element` every
 // element passed `instanceof HTMLIFrameElement`, so style-loader's
 // "insert target is an iframe" branch took `contentDocument.head` of <head>
@@ -14423,7 +14799,6 @@ globalThis.HTMLSlotElement = class HTMLSlotElement extends Element {
   assignedNodes(options) { return _slotAssignedNodes(this, !!(options && options.flatten)); }
   assignedElements(options) { return this.assignedNodes(options).filter(n => n.nodeType === 1); }
 };
-globalThis.HTMLOptionElement = Element;
 globalThis.HTMLDataListElement = Element;
 globalThis.HTMLFieldSetElement = Element;
 globalThis.HTMLLegendElement = Element;
@@ -14433,6 +14808,14 @@ globalThis.HTMLDialogElement = Element;
 // Identity-only interfaces still need distinct prototypes. Inheriting Element
 // preserves implemented DOM behavior without making unrelated tags pass brand checks.
 for (const [name, tags] of Object.entries({
+  HTMLAnchorElement: ['a'], HTMLBRElement: ['br'], HTMLBodyElement: ['body'],
+  HTMLButtonElement: ['button'], HTMLDataListElement: ['datalist'], HTMLDetailsElement: ['details'],
+  HTMLDialogElement: ['dialog'], HTMLDivElement: ['div'], HTMLFieldSetElement: ['fieldset'],
+  HTMLHRElement: ['hr'], HTMLHeadElement: ['head'], HTMLHeadingElement: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'],
+  HTMLHtmlElement: ['html'], HTMLLabelElement: ['label'], HTMLLegendElement: ['legend'],
+  HTMLLinkElement: ['link'], HTMLParagraphElement: ['p'], HTMLPreElement: ['pre'],
+  HTMLProgressElement: ['progress'], HTMLScriptElement: ['script'], HTMLSpanElement: ['span'],
+  HTMLStyleElement: ['style'], HTMLTemplateElement: ['template'], HTMLUListElement: ['ul'],
   HTMLAreaElement: ['area'], HTMLBaseElement: ['base'], HTMLDListElement: ['dl'],
   HTMLDataElement: ['data'], HTMLDirectoryElement: ['dir'], HTMLEmbedElement: ['embed'],
   HTMLFontElement: ['font'], HTMLFrameElement: ['frame'], HTMLFrameSetElement: ['frameset'],
@@ -14440,21 +14823,53 @@ for (const [name, tags] of Object.entries({
   HTMLMeterElement: ['meter'], HTMLModElement: ['del', 'ins'], HTMLObjectElement: ['object'],
   HTMLOptGroupElement: ['optgroup'], HTMLOutputElement: ['output'], HTMLParamElement: ['param'],
   HTMLPictureElement: ['picture'], HTMLQuoteElement: ['blockquote', 'q'], HTMLSourceElement: ['source'],
-  HTMLTableCaptionElement: ['caption'], HTMLTableCellElement: ['td', 'th'],
+  HTMLSelectElement: ['select'], HTMLOptionElement: ['option'],
+  HTMLTableElement: ['table'], HTMLTableCaptionElement: ['caption'], HTMLTableCellElement: ['td', 'th'],
   HTMLTableColElement: ['col', 'colgroup'], HTMLTableRowElement: ['tr'],
   HTMLTableSectionElement: ['tbody', 'thead', 'tfoot'], HTMLTimeElement: ['time'], HTMLTitleElement: ['title'],
 })) {
-  if (globalThis[name] !== undefined) continue;
-  const Interface = class extends Element {
-    constructor(nid, token) {
-      if (token !== _htmlInterfaceToken) {
+  if (globalThis[name] !== undefined && globalThis[name] !== Element) continue;
+  let Interface;
+  if (name === 'HTMLSelectElement') {
+    let nativeSelectConstructor = null;
+    Interface = class extends Element {
+      constructor(nid, token) {
+        if (token === _htmlInterfaceToken) {
+          if (!nativeSelectConstructor) {
+            const allocate = __obscuraCore.ops.op_create_select_allocator(new.target.prototype,
+              _selectIndexedSnapshot, _selectIndexedSet);
+            nativeSelectConstructor = class extends Element {
+              constructor(nid) {
+                if (typeof nid !== 'number' || (nid >>> 0) !== nid) throw new TypeError('Could not initialize native select');
+                const select = new allocate();
+                select._nid = nid;
+                return select;
+              }
+            };
+            // Keep the public interface for upgrades, but wrap ordinary selects directly.
+            _additionalHtmlElementClasses.select = nativeSelectConstructor;
+            _additionalHtmlElementClasses.SELECT = nativeSelectConstructor;
+          }
+          return new nativeSelectConstructor(nid);
+        }
         const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
         if (!entry || new.target !== entry.constructor || entry.constructed) throw new TypeError('Illegal constructor');
+        super(nid);
       }
-      super(nid);
-    }
-  };
+    };
+  } else {
+    Interface = class extends Element {
+      constructor(nid, token) {
+        if (token !== _htmlInterfaceToken) {
+          const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
+          if (!entry || new.target !== entry.constructor || entry.constructed) throw new TypeError('Illegal constructor');
+        }
+        super(nid);
+      }
+    };
+  }
   Object.defineProperty(Interface, 'name', {value: name, configurable: true});
+  Object.defineProperty(Interface, 'length', {value: 0, configurable: true});
   Object.defineProperty(Interface.prototype, Symbol.toStringTag, {value: name, configurable: true});
   Object.defineProperty(globalThis, name, {value: Interface, writable: true, configurable: true});
   for (const tag of tags) {
@@ -14462,6 +14877,328 @@ for (const [name, tags] of Object.entries({
     _additionalHtmlElementClasses[tag.toUpperCase()] = Interface;
   }
 }
+
+// Ordinary elements must be able to store their own form references.
+{
+  const descriptor = { ...Object.getOwnPropertyDescriptor(Element.prototype, 'form'), enumerable: true };
+  for (const Interface of [HTMLButtonElement, HTMLFieldSetElement, HTMLInputElement,
+      HTMLLabelElement, HTMLLegendElement, HTMLObjectElement, HTMLOutputElement,
+      HTMLSelectElement, HTMLTextAreaElement, HTMLOptionElement]) {
+    Object.defineProperty(Interface.prototype, 'form', descriptor);
+  }
+  delete Element.prototype.form;
+}
+
+// URL members on ordinary elements make detached roots look like shadow hosts.
+for (const name of ['protocol','username','password','host','hostname',
+    'port','pathname','search','hash','origin']) {
+  const descriptor = { ...Object.getOwnPropertyDescriptor(Element.prototype, name), enumerable: true };
+  Object.defineProperty(HTMLAnchorElement.prototype, name, descriptor);
+  Object.defineProperty(HTMLAreaElement.prototype, name, descriptor);
+  delete Element.prototype[name];
+}
+
+HTMLScriptElement.supports = {
+  supports(type) {
+    if (arguments.length < 1) throw new TypeError("HTMLScriptElement.supports requires a script type");
+    type = `${type}`;
+    // Speculative navigation is not implemented; do not advertise its script type.
+    return type === 'classic' || type === 'module' || type === 'importmap';
+  },
+}.supports;
+_markNative(HTMLScriptElement.supports);
+
+{
+  const reflectSet = Reflect.set;
+  Object.defineProperty(HTMLIFrameElement.prototype, 'sandbox', {
+    get: Object.getOwnPropertyDescriptor(Element.prototype, 'sandbox').get,
+    set: _markNative(Object.getOwnPropertyDescriptor({
+      set sandbox(value) {
+        if (_tableElementTag(this) !== 'iframe') throw new TypeError('Illegal invocation');
+        reflectSet(this.sandbox, 'value', value);
+      },
+    }, 'sandbox').set),
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+let _formOwnerSnapshots = new WeakMap();
+let _formControlSnapshots = new WeakMap();
+let _formCacheEpoch = null;
+function _formEpoch() {
+  if (!_formCacheEpoch) {
+    const buffer = __obscuraCore.ops.op_form_cache_buffer(_realmFrameId);
+    if (buffer === null) throw new TypeError('Illegal invocation');
+    _formCacheEpoch = new Uint32Array(buffer);
+  }
+  return _formCacheEpoch;
+}
+function _readFormOwner(control) {
+  const epoch = _formEpoch();
+  let snapshot = _formOwnerSnapshots.get(control);
+  if (!snapshot || snapshot.low !== epoch[0] || snapshot.high !== epoch[1]) {
+    snapshot = {low:epoch[0], high:epoch[1],
+      owner:_wrapEl(__obscuraCore.ops.op_form_owner(control._nid, _realmFrameId))};
+    _formOwnerSnapshots.set(control, snapshot);
+  }
+  return snapshot.owner;
+}
+function _formOwnerMember() {
+  if (!this || _nodeCacheGet(this._nid) !== this) throw new TypeError('Illegal invocation');
+  return _readFormOwner(this);
+}
+function _formOwner(control) {
+  if (control && _nodeCacheGet(control._nid) === control) {
+    return _readFormOwner(control);
+  }
+  const member = control && _documentRealmMember(control, 'formOwner');
+  if (member && member !== _formOwnerMember) return Reflect.apply(member, control, []);
+  throw new TypeError('Illegal invocation');
+}
+function _formControlsMember() {
+  if (!this || _nodeCacheGet(this._nid) !== this) throw new TypeError('Illegal invocation');
+  const epoch = _formEpoch();
+  let snapshot = _formControlSnapshots.get(this);
+  if (!snapshot || snapshot.low !== epoch[0] || snapshot.high !== epoch[1]) {
+    const ids = _domParse('form_controls', this._nid);
+    if (ids === null) throw new TypeError('Illegal invocation');
+    snapshot = {low:epoch[0], high:epoch[1], ids};
+    _formControlSnapshots.set(this, snapshot);
+  }
+  return _formControlsSnapshot(snapshot.ids);
+}
+function _formControls(form) {
+  if (!form || _nodeCacheGet(form._nid) !== form) {
+    const member = form && _documentRealmMember(form, 'formControls');
+    if (member && member !== _formControlsMember) return Reflect.apply(member, form, []);
+    throw new TypeError('Illegal invocation');
+  }
+  return Reflect.apply(_formControlsMember, form, []);
+}
+
+// Keep the existing writable array snapshot, but wrap native IDs only when
+// observed. A length read must not construct every external control wrapper.
+function _formControlsSnapshot(ids) {
+  const target = new HTMLCollection();
+  let hydrated = false;
+  const index = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)
+    && Number(key) < 4294967295;
+  function materialize(i) {
+    if (!Object.prototype.hasOwnProperty.call(target, i)) target[i] = _wrapEl(ids[i]);
+    return target[i];
+  }
+  function hydrate() {
+    if (hydrated) return;
+    for (let i = 0; i < ids.length; i++) materialize(i);
+    target.length = ids.length;
+    hydrated = true;
+  }
+  return new Proxy(target, {
+    get(t, key, receiver) {
+      if (!hydrated) {
+        if (key === 'length') return ids.length;
+        if (index(key) && Number(key) < ids.length) return materialize(Number(key));
+      }
+      const value = Reflect.get(t, key, receiver);
+      if (value !== undefined || typeof key !== 'string') return value;
+      hydrate();
+      return _htmlCollectionProxy.get(t, key, receiver);
+    },
+    has(t, key) {
+      if (!hydrated && index(key) && Number(key) < ids.length) return true;
+      if (Reflect.has(t, key)) return true;
+      hydrate();
+      return _htmlCollectionProxy.has(t, key);
+    },
+    ownKeys(t) {
+      hydrate();
+      return Reflect.ownKeys(t);
+    },
+    getOwnPropertyDescriptor(t, key) {
+      hydrate();
+      return Reflect.getOwnPropertyDescriptor(t, key);
+    },
+    set(t, key, value, receiver) {
+      hydrate();
+      return Reflect.set(t, key, value, receiver);
+    },
+    defineProperty(t, key, descriptor) {
+      hydrate();
+      return Reflect.defineProperty(t, key, descriptor);
+    },
+    deleteProperty(t, key) {
+      hydrate();
+      return Reflect.deleteProperty(t, key);
+    },
+    preventExtensions(t) {
+      hydrate();
+      return Reflect.preventExtensions(t);
+    },
+  });
+}
+
+const _selectApply = Reflect.apply;
+const _selectElementRemove = Element.prototype.remove;
+function _selectTagIsValid(nid) {
+  const info = _domParse('tag_name', nid, 'interface');
+  return typeof info === 'string' ? info === 'SELECT'
+    : !!info && info[1] === 'http://www.w3.org/1999/xhtml' && info[2] === 'select';
+}
+function _validateSelectMember() {
+  const nid = this && this._nid;
+  return !!this && _nodeCacheGet(nid) === this && _selectTagIsValid(nid);
+}
+function _validateSelect() {
+  const nid = this && this._nid;
+  if (!this || _nodeCacheGet(nid) !== this) {
+    const member = this && _documentRealmMember(this, 'validateSelect');
+    if (member && member !== _validateSelectMember && _selectApply(member, this, [])) return;
+    throw new TypeError('Illegal invocation');
+  }
+  if (!_selectTagIsValid(nid)) throw new TypeError('Illegal invocation');
+}
+function _selectOptionsMember() {
+  const nid = this && this._nid;
+  if (!this || _nodeCacheGet(nid) !== this) return null;
+  const ids = _domParse('select_options', nid);
+  return ids === null ? null : ids.map(_wrapEl);
+}
+function _selectOptions(select) {
+  const nid = select && select._nid;
+  if (!select || _nodeCacheGet(nid) !== select) {
+    const member = select && _documentRealmMember(select, 'selectOptions');
+    if (member && member !== _selectOptionsMember) {
+      const options = _selectApply(member, select, []);
+      if (options !== null) return options;
+    }
+    throw new TypeError('Illegal invocation');
+  }
+  const ids = _domParse('select_options', nid);
+  if (ids === null) throw new TypeError('Illegal invocation');
+  return ids.map(_wrapEl);
+}
+const _selectIndexedSnapshots = new WeakMap();
+function _selectIndexedSnapshot() {
+  if (_nodeCacheGet(this._nid) !== this) throw new TypeError('Illegal invocation');
+  const epoch = _formEpoch();
+  let snapshot = _selectIndexedSnapshots.get(this);
+  if (!snapshot || snapshot.low !== epoch[0] || snapshot.high !== epoch[1]) {
+    snapshot = {low:epoch[0], high:epoch[1], options:_selectOptions(this)};
+    _selectIndexedSnapshots.set(this, snapshot);
+  }
+  return snapshot.options;
+}
+function _selectIndexedSet(index, value) {
+  if (_nodeCacheGet(this._nid) !== this) throw new TypeError('Illegal invocation');
+  if (value != null) {
+    Reflect.apply(_optionIndexGetter, value, []);
+    if (index >= 100000) throw new RangeError('Maximum supported select length is 100000');
+  }
+  const options = _selectOptions(this);
+  const current = options[index];
+  if (value == null) {
+    if (current) Reflect.apply(_selectElementRemove, current, []);
+  } else if (current !== value) {
+    if (index >= options.length) {
+      if (index > options.length) this.length = index;
+      this.appendChild(value);
+    } else {
+      current.parentNode.replaceChild(value, current);
+    }
+  }
+}
+function _optionIndexMember() {
+  const nid = this && this._nid;
+  return this && _nodeCacheGet(nid) === this ? _domParse('option_index', nid) : null;
+}
+function _optionIndexGetter() {
+  const nid = this && this._nid;
+  if (!this || _nodeCacheGet(nid) !== this) {
+    const member = this && _documentRealmMember(this, 'optionIndex');
+    if (member && member !== _optionIndexMember) {
+      const index = _selectApply(member, this, []);
+      if (index !== null) return index;
+    }
+    throw new TypeError('Illegal invocation');
+  }
+  const index = _domParse('option_index', nid);
+  if (index === null) throw new TypeError('Illegal invocation');
+  return index;
+}
+Object.defineProperties(HTMLSelectElement.prototype, {
+  length: {
+    get() {
+      return this && _nodeCacheGet(this._nid) === this
+        ? _selectApply(_selectIndexedSnapshot, this, []).length
+        : _selectOptions(this).length;
+    },
+    set(value) {
+      _selectApply(_validateSelect, this, []);
+      const length = +value >>> 0;
+      if (length > 100000) {
+        console.warn("Failed to set the 'length' property on 'HTMLSelectElement': maximum supported length is 100000.");
+        return;
+      }
+      const options = _selectOptions(this);
+      for (let i = options.length - 1; i >= length; i--) {
+        _selectApply(_selectElementRemove, options[i], []);
+      }
+      for (let i = options.length; i < length; i++) {
+        this.appendChild(this.ownerDocument.createElement('option'));
+      }
+    },
+    configurable: true, enumerable: true,
+  },
+  item: {
+    value: function item(index) {
+      _selectApply(_validateSelect, this, []);
+      if (!arguments.length) throw new TypeError("Failed to execute 'item' on 'HTMLSelectElement': 1 argument required.");
+      index = +index >>> 0;
+      return _selectOptions(this)[index] || null;
+    },
+    writable: true, configurable: true, enumerable: true,
+  },
+  namedItem: {
+    value: function namedItem(name) {
+      _selectApply(_validateSelect, this, []);
+      if (!arguments.length) throw new TypeError("Failed to execute 'namedItem' on 'HTMLSelectElement': 1 argument required.");
+      if (typeof name === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+      name = String(name);
+      if (!name) return null;
+      for (const option of _selectOptions(this)) {
+        if (option.id === name || option.getAttribute('name') === name) return option;
+      }
+      return null;
+    },
+    writable: true, configurable: true, enumerable: true,
+  },
+  remove: {
+    value: function remove(index = undefined) {
+      _selectApply(_validateSelect, this, []);
+      if (!arguments.length) {
+        return _selectApply(_selectElementRemove, this, []);
+      }
+      index = +index | 0;
+      const option = _selectOptions(this)[index];
+      if (option) _selectApply(_selectElementRemove, option, []);
+    },
+    writable: true, configurable: true, enumerable: true,
+  },
+});
+Object.defineProperty(HTMLSelectElement, 'length', {value: 0, configurable: true});
+Object.defineProperty(HTMLOptionElement, 'length', {value: 0, configurable: true});
+Object.defineProperty(_optionIndexGetter, 'name', {value: 'get index', configurable: true});
+Object.defineProperty(HTMLOptionElement.prototype, 'index', {
+  get: _optionIndexGetter, configurable: true, enumerable: true,
+});
+for (const name of ['length', 'item', 'namedItem', 'remove']) {
+  const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, name);
+  for (const method of [descriptor.get, descriptor.set, descriptor.value]) {
+    if (method) _markNative(method);
+  }
+}
+_markNative(_optionIndexGetter);
 
 // SVGAnimatedString backs the className and href reflections on SVG elements.
 // baseVal and animVal both read the live attribute (no SMIL animation), and
@@ -14736,6 +15473,7 @@ Object.assign(globalThis.XPathResult, {
 // XMLDocument is a subclass of Document (DOMParser of an XML type and
 // implementation.createDocument produce one). The interface must exist globally.
 if (typeof XMLDocument === "undefined") globalThis.XMLDocument = class XMLDocument extends Document {};
+const _nativeXMLDocument = XMLDocument;
 // ParentNode mixin: Document and DocumentFragment are ParentNodes too, so they
 // share Element's append / prepend / replaceChildren.
 for (const _proto of [Document.prototype, DocumentFragment.prototype]) {
@@ -14789,6 +15527,305 @@ const _htmlCollectionProxy = {
     return typeof k === "string" && !!(t.namedItem && t.namedItem(k));
   },
 };
+const _tableRowCollections = new WeakMap();
+const _tableRealmMembers = Object.create(null);
+function _tableRowsGetter() {
+  if (!this || _cache.get(this._nid) !== this) {
+    return _tableMemberReceiver(this, 'HTMLTableElement', 'rows', 'get').call(this);
+  }
+  if (_tableRowCollections.has(this)) return _tableRowCollections.get(this);
+  const collection = _createTableCollection(this, 'table_rows');
+  _tableRowCollections.set(this, collection);
+  return collection;
+}
+function _createTableCollection(table, op) {
+  let epoch = -1;
+  let elements = [];
+  function refresh() {
+    if (epoch !== _domMutationEpoch) {
+      const ids = _domParse(op, table._nid);
+      if (ids === null) throw new TypeError('Illegal invocation');
+      elements = ids.map(_wrapEl);
+      epoch = _domMutationEpoch;
+    }
+    return elements;
+  }
+  const index = key => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key)
+    && Number(key) < 4294967295;
+  const target = Object.create(HTMLCollection.prototype);
+  const collection = new Proxy(target, {
+    get(t, key, receiver) {
+      const rows = refresh();
+      if (key === 'length') return rows.length;
+      if (key === Symbol.toStringTag && !Reflect.has(t, key)) return 'HTMLCollection';
+      if (index(key)) return rows[Number(key)];
+      const value = Reflect.get(t, key, receiver);
+      if (value !== undefined || typeof key !== 'string') return value;
+      return HTMLCollection.prototype.namedItem.call(receiver, key) || undefined;
+    },
+    has(t, key) {
+      if (index(key)) return Number(key) < refresh().length;
+      return Reflect.has(t, key) || (typeof key === 'string'
+        && !!HTMLCollection.prototype.namedItem.call(collection, key));
+    },
+    ownKeys(t) {
+      const rows = refresh();
+      const keys = new Set();
+      for (let i = 0; i < rows.length; i++) keys.add(String(i));
+      rows.forEach(row => {
+        for (const name of [row.id, row.getAttribute('name')]) {
+          if (name && !Reflect.has(t, name)) keys.add(name);
+        }
+      });
+      for (const key of Reflect.ownKeys(t)) keys.add(key);
+      return [...keys];
+    },
+    getOwnPropertyDescriptor(t, key) {
+      if (index(key)) {
+        const row = refresh()[Number(key)];
+        return row ? {value: row, writable: false, enumerable: true, configurable: true} : undefined;
+      }
+      const descriptor = Reflect.getOwnPropertyDescriptor(t, key);
+      if (descriptor || typeof key !== 'string' || Reflect.has(t, key)) return descriptor;
+      const row = HTMLCollection.prototype.namedItem.call(collection, key);
+      return row ? {value: row, writable: false, enumerable: false, configurable: true} : undefined;
+    },
+    set(t, key, value, receiver) {
+      if (key === 'length' || index(key)
+          || (typeof key === 'string' && !Reflect.has(t, key)
+            && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
+      return Reflect.set(t, key, value, receiver);
+    },
+    defineProperty(t, key, descriptor) {
+      if (key === 'length' || index(key)
+          || (typeof key === 'string' && !Reflect.has(t, key)
+            && HTMLCollection.prototype.namedItem.call(collection, key))) return false;
+      return Reflect.defineProperty(t, key, descriptor);
+    },
+    deleteProperty(t, key) {
+      if (index(key)) return Number(key) >= refresh().length;
+      if (typeof key === 'string' && !Reflect.has(t, key)
+          && HTMLCollection.prototype.namedItem.call(collection, key)) return false;
+      return Reflect.deleteProperty(t, key);
+    },
+    preventExtensions() { return false; },
+  });
+  refresh();
+  return collection;
+}
+Object.defineProperty(HTMLTableElement, 'length', {value: 0, configurable: true});
+Object.defineProperty(_tableRowsGetter, 'name', {value: 'get rows', configurable: true});
+Object.defineProperty(HTMLTableElement.prototype, 'rows', {
+  get: _tableRowsGetter, enumerable: true, configurable: true,
+});
+_markNative(_tableRowsGetter);
+_tableRealmMembers['HTMLTableElement.rows.get'] = _tableRowsGetter;
+function _tableRealmDispatch(iface, member, accessor, args) {
+  if (!this || _nodeCacheGet(this._nid) !== this) throw new TypeError('Illegal invocation');
+  const implementation = _tableRealmMembers[iface + '.' + member + '.' + (accessor || 'value')];
+  if (!implementation) throw new TypeError('Illegal invocation');
+  return Reflect.apply(implementation, this, args);
+}
+function _tableMemberReceiver(receiver, iface, member, accessor) {
+  if (receiver && _cache.get(receiver._nid) === receiver) return null;
+  const dispatch = receiver && _documentRealmMember(receiver, 'tableMember');
+  if (dispatch && dispatch !== _tableRealmDispatch) {
+    return (...args) => Reflect.apply(dispatch, receiver, [iface, member, accessor, args]);
+  }
+  throw new TypeError('Illegal invocation');
+}
+function _tableMemberValue(receiver, op) {
+  const value = _domParse(op, receiver._nid);
+  if (value === null) throw new TypeError('Illegal invocation');
+  return value;
+}
+function _tableElementTagMember() {
+  if (!this || _nodeCacheGet(this._nid) !== this) throw new TypeError('Expected an HTMLElement');
+  const info = _domParse('tag_name', this._nid, 'interface');
+  if (typeof info === 'string' && info) return info.toLowerCase();
+  if (info && info[1] === 'http://www.w3.org/1999/xhtml') return info[2];
+  throw new TypeError('Expected an HTMLElement');
+}
+function _tableElementTag(value) {
+  if (value && _nodeCacheGet(value._nid) === value) {
+    return Reflect.apply(_tableElementTagMember, value, []);
+  }
+  const member = value && _documentRealmMember(value, 'tableElementTag');
+  if (member && member !== _tableElementTagMember) return Reflect.apply(member, value, []);
+  throw new TypeError('Expected an HTMLElement');
+}
+function _defineTableGetter(iface, member, op, collection = false, element = false) {
+  const cache = collection ? new WeakMap() : null;
+  const getter = function () {
+    const foreign = _tableMemberReceiver(this, iface, member, 'get');
+    if (foreign) return foreign.call(this);
+    if (cache) {
+      if (cache.has(this)) return cache.get(this);
+      const value = _createTableCollection(this, op);
+      cache.set(this, value);
+      return value;
+    }
+    const value = _tableMemberValue(this, op);
+    return element ? (value.length ? _wrapEl(value[0]) : null) : value;
+  };
+  Object.defineProperty(getter, 'name', {value: 'get ' + member, configurable: true});
+  Object.defineProperty(globalThis[iface].prototype, member, {
+    get: getter, enumerable: true, configurable: true,
+  });
+  _markNative(getter);
+  _tableRealmMembers[iface + '.' + member + '.get'] = getter;
+}
+_defineTableGetter('HTMLTableElement', 'tBodies', 'table_bodies', true);
+_defineTableGetter('HTMLTableElement', 'tHead', 'table_head', false, true);
+_defineTableGetter('HTMLTableElement', 'tFoot', 'table_foot', false, true);
+_defineTableGetter('HTMLTableSectionElement', 'rows', 'table_section_rows', true);
+_defineTableGetter('HTMLTableRowElement', 'cells', 'table_row_cells', true);
+_defineTableGetter('HTMLTableRowElement', 'rowIndex', 'table_row_index');
+_defineTableGetter('HTMLTableRowElement', 'sectionRowIndex', 'table_section_row_index');
+_defineTableGetter('HTMLTableCellElement', 'cellIndex', 'table_cell_index');
+const _tableAttributeGet = Element.prototype.getAttribute;
+const _tableAttributeSet = Element.prototype.setAttribute;
+function _defineTableSpan(member, attr, minimum, maximum) {
+  const getter = function () {
+    const foreign = _tableMemberReceiver(this, 'HTMLTableCellElement', member, 'get');
+    if (foreign) return foreign.call(this);
+    if (_tableMemberValue(this, 'table_interface') !== 'HTMLTableCellElement') throw new TypeError('Illegal invocation');
+    const parsed = /^[ \t\n\f\r]*([+-]?[0-9]+)/.exec(_tableAttributeGet.call(this, attr) || '');
+    if (!parsed) return 1;
+    const value = +parsed[1];
+    return value < 0 ? 1 : value <= minimum ? minimum : value > maximum ? maximum : value;
+  };
+  const setter = function (value) {
+    const foreign = _tableMemberReceiver(this, 'HTMLTableCellElement', member, 'set');
+    if (foreign) return foreign.call(this, value);
+    if (_tableMemberValue(this, 'table_interface') !== 'HTMLTableCellElement') throw new TypeError('Illegal invocation');
+    // Reflection stores the unsigned value; only the getter applies span limits.
+    const number = value >>> 0;
+    _tableAttributeSet.call(this, attr, String(number <= 2147483647 ? number : 1));
+  };
+  for (const [accessor, implementation] of [['get', getter], ['set', setter]]) {
+    Object.defineProperty(implementation, 'name', {value: accessor + ' ' + member, configurable: true});
+    _markNative(implementation);
+    _tableRealmMembers['HTMLTableCellElement.' + member + '.' + accessor] = implementation;
+  }
+  Object.defineProperty(HTMLTableCellElement.prototype, member, {
+    get: getter, set: setter, enumerable: true, configurable: true,
+  });
+}
+_defineTableSpan('colSpan', 'colspan', 1, 1000);
+_defineTableSpan('rowSpan', 'rowspan', 0, 65534);
+function _defineTableMethod(iface, member, implementation) {
+  const method = function (...args) {
+    const foreign = _tableMemberReceiver(this, iface, member);
+    if (foreign) return foreign.apply(this, args);
+    if (_tableMemberValue(this, 'table_interface') !== iface) throw new TypeError('Illegal invocation');
+    return implementation.apply(this, args);
+  };
+  Object.defineProperty(method, 'name', {value: member, configurable: true});
+  Object.defineProperty(method, 'length', {
+    value: member.startsWith('delete') ? 1 : 0, configurable: true,
+  });
+  Object.defineProperty(globalThis[iface].prototype, member, {
+    value: method, writable: true, enumerable: true, configurable: true,
+  });
+  _markNative(method);
+  _tableRealmMembers[iface + '.' + member + '.value'] = method;
+}
+function _tableIndex(index, length, method, iface, inserting) {
+  index = +index | 0;
+  if (index < -1 || index > length - (inserting ? 0 : 1)) {
+    throw new DOMException("Failed to execute '" + method + "' on '" + iface
+      + "': The index is outside the allowed range.", 'IndexSizeError');
+  }
+  return index;
+}
+function _insertTableRow(rows, container, index, iface) {
+  index = _tableIndex(index, rows.length, 'insertRow', iface, true);
+  const row = container.ownerDocument.createElement('tr');
+  if (index === -1 || index === rows.length) {
+    (rows.length ? rows[rows.length - 1].parentNode : container).appendChild(row);
+  } else {
+    rows[index].parentNode.insertBefore(row, rows[index]);
+  }
+  return row;
+}
+function _deleteTableMember(rows, index, method, iface) {
+  index = _tableIndex(index, rows.length, method, iface, false);
+  if (index === -1) {
+    if (rows.length) rows[rows.length - 1].remove();
+  } else {
+    rows[index].remove();
+  }
+}
+_defineTableMethod('HTMLTableElement', 'createTBody', function () {
+  const body = this.ownerDocument.createElement('tbody');
+  const bodies = this.tBodies;
+  const last = bodies[bodies.length - 1];
+  this.insertBefore(body, last ? last.nextSibling : null);
+  return body;
+});
+_defineTableMethod('HTMLTableElement', 'insertRow', function (index = -1) {
+  index = +index | 0;
+  const rows = this.rows;
+  index = _tableIndex(index, rows.length, 'insertRow', 'HTMLTableElement', true);
+  if (rows.length) return _insertTableRow(rows, this, index, 'HTMLTableElement');
+  const bodies = this.tBodies;
+  const body = bodies.length ? bodies[bodies.length - 1] : this.createTBody();
+  return _insertTableRow(rows, body, index, 'HTMLTableElement');
+});
+_defineTableMethod('HTMLTableElement', 'deleteRow', function (index) {
+  if (!arguments.length) throw new TypeError("Failed to execute 'deleteRow': 1 argument required.");
+  index = +index | 0;
+  _deleteTableMember(this.rows, index, 'deleteRow', 'HTMLTableElement');
+});
+_defineTableMethod('HTMLTableSectionElement', 'insertRow', function (index = -1) {
+  index = +index | 0;
+  return _insertTableRow(this.rows, this, index, 'HTMLTableSectionElement');
+});
+_defineTableMethod('HTMLTableSectionElement', 'deleteRow', function (index) {
+  if (!arguments.length) throw new TypeError("Failed to execute 'deleteRow': 1 argument required.");
+  index = +index | 0;
+  _deleteTableMember(this.rows, index, 'deleteRow', 'HTMLTableSectionElement');
+});
+_defineTableMethod('HTMLTableRowElement', 'insertCell', function (index = -1) {
+  index = +index | 0;
+  const cells = this.cells;
+  index = _tableIndex(index, cells.length, 'insertCell', 'HTMLTableRowElement', true);
+  const cell = this.ownerDocument.createElement('td');
+  this.insertBefore(cell, index === -1 || index === cells.length ? null : cells[index]);
+  return cell;
+});
+_defineTableMethod('HTMLTableRowElement', 'deleteCell', function (index) {
+  if (!arguments.length) throw new TypeError("Failed to execute 'deleteCell': 1 argument required.");
+  index = +index | 0;
+  _deleteTableMember(this.cells, index, 'deleteCell', 'HTMLTableRowElement');
+});
+for (const [member, tag, op] of [['tHead', 'thead', 'table_head'], ['tFoot', 'tfoot', 'table_foot']]) {
+  const setter = function (value) {
+    const foreign = _tableMemberReceiver(this, 'HTMLTableElement', member, 'set');
+    if (foreign) return foreign.call(this, value);
+    _tableMemberValue(this, op);
+    if (value != null) {
+      if (_tableElementTag(value) !== tag) throw new DOMException('Invalid table section', 'HierarchyRequestError');
+    }
+    const current = this[member];
+    if (current) current.remove();
+    if (value == null) return;
+    if (tag === 'tfoot') this.appendChild(value);
+    else {
+      let before = this.firstChild;
+      while (before && _isHTMLEl(before) && ['caption', 'colgroup'].includes(before.localName)) {
+        before = before.nextSibling;
+      }
+      this.insertBefore(value, before);
+    }
+  };
+  Object.defineProperty(setter, 'name', {value: 'set ' + member, configurable: true});
+  Object.defineProperty(HTMLTableElement.prototype, member, {set: setter});
+  _markNative(setter);
+  _tableRealmMembers['HTMLTableElement.' + member + '.set'] = setter;
+}
+Object.freeze(_tableRealmMembers);
 // True for elements in the HTML namespace (the only ones whose name attribute
 // contributes to an HTMLCollection's supported property names).
 function _isHTMLEl(el) {
@@ -14826,14 +15863,11 @@ function _windowNamedCandidates(name) {
 }
 
 function _windowNamedValue(name) {
-  const matches = _windowNamedCandidates(name);
+  const contextId = __obscuraCore.ops.op_frame_relation(_realmContextId, 3, 0, name);
+  if (contextId >= 0) return _windowForContext(contextId);
+  const matches = _windowNamedCandidates(name).filter(([nid, namedFrame]) =>
+    !namedFrame || _domParse('get_attribute', nid, 'id') === name);
   if (matches.length === 0) return undefined;
-  for (const [nid, namedFrame] of matches) {
-    if (namedFrame) {
-      const window = _wrapEl(nid).contentWindow;
-      if (window) return window;
-    }
-  }
   if (matches.length > 1) return HTMLCollection._from(matches.map(([nid]) => _wrapEl(nid)));
   return _wrapEl(matches[0][0]);
 }
@@ -15374,6 +16408,7 @@ class _IframeDocument {
     this.hidden = false;
 
     this._root = document.createElement('html');
+    _setDocumentRootState(_documentInstances, this, { nid:this._root._nid, element:true });
     this._head = document.createElement('head');
     this._body = document.createElement('body');
     _iframeDocumentRoots.add(this._root);
@@ -15398,9 +16433,9 @@ class _IframeDocument {
     }
   }
 
-  get documentElement() { return this._root; }
-  get head() { return this._head; }
-  get body() { return this._body; }
+  get documentElement() { return _documentPart(this, 'documentElement', 'document_element'); }
+  get head() { return _documentPart(this, 'head', 'document_head'); }
+  get body() { return _documentPart(this, 'body', 'document_body'); }
   get title() { return this._title; }
   set title(v) { this._title = v; }
   get URL() { return this._url; }
@@ -15453,6 +16488,7 @@ class _IframeDocument {
     if (index !== -1) list.splice(index, 1);
   }
   dispatchEvent(event) {
+    _demoteAuthorEvent(event);
     const type = event && event.type;
     if (!type) return true;
     const list = this._listeners && this._listeners[type];
@@ -15617,7 +16653,6 @@ globalThis.__obscura_liveFrameIds = function () {
 // surviving reference keeps the frame's context and DOM tree alive.
 globalThis.__obscura_forgetFrame = function (frameId) {
   _dom('retire_frame', frameId);
-  _remoteWindows.delete(frameId);
   delete globalThis.__obscura_frameElements[frameId];
   delete globalThis.__obscura_frameObjects[frameId];
   delete globalThis.__obscura_frameWindows[frameId];
@@ -15643,7 +16678,7 @@ function _targetOriginAllows(targetOrigin, receiverOrigin, senderOrigin) {
   return receiverOrigin === expected;
 }
 
-function _sendRealmMessage(targetFrameId, data, targetOrigin) {
+function _serializeFrameMessage(data) {
   let json;
   // Structured clone cannot cross realms here. JSON carries what postMessage is
   // actually used for; anything else throws the same DataCloneError a browser
@@ -15654,6 +16689,18 @@ function _sendRealmMessage(targetFrameId, data, targetOrigin) {
     throw new DOMException('The object could not be cloned.', 'DataCloneError');
   }
   if (json === undefined) json = '{"v":null}';
+  return json;
+}
+
+function _sendContextMessage(contextId, data, targetOrigin) {
+  const frameId = __obscuraCore.ops.op_frame_relation(contextId, 5, 0, '');
+  if (frameId >= 0) return _sendRealmMessage(frameId, data, targetOrigin);
+  _serializeFrameMessage(data);
+  if (targetOrigin !== undefined && targetOrigin !== null) String(targetOrigin);
+}
+
+function _sendRealmMessage(targetFrameId, data, targetOrigin) {
+  const json = _serializeFrameMessage(data);
   // An unspecified targetOrigin stays permissive (empty string); the receiver
   // enforces a specified one against its own origin in __obscura_deliverMessage.
   const to = (targetOrigin === undefined || targetOrigin === null) ? '' : String(targetOrigin);
@@ -15665,7 +16712,7 @@ function _sendRealmMessage(targetFrameId, data, targetOrigin) {
   const clone = JSON.parse(json).v;
   setTimeout(() => {
     try {
-      globalThis.dispatchEvent(globalThis.__obscura_markTrusted(
+      _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
         new MessageEvent('message', { data: clone, origin, source: globalThis })));
     } catch (error) {
       console.error('message listener failed:', error && error.message || error);
@@ -15688,14 +16735,15 @@ function _frameObjectsFor(element) {
   return entry || null;
 }
 
-function _connectInsertedFrames(root, html) {
-  if (root.isConnected && /<iframe[\s/>]/i.test(html)) {
-    _runPostConnectionSteps(Array.from(root.querySelectorAll('iframe')));
+function _connectInsertedResources(root, html) {
+  if (root.isConnected && /<(?:iframe|img)[\s/>]/i.test(html)) {
+    _runPostConnectionSteps(Array.from(root.querySelectorAll('iframe,img[onload],img[onerror]')));
   }
 }
 
 function _ensureInitialFrameRealm(element, srcdoc) {
   if (element._frameId || !element.isConnected) return;
+  _connectFrameContext(element);
   // An opaque sandbox must never receive the creator's security token.
   let opaque = element.hasAttribute('sandbox') &&
       !element.getAttribute('sandbox').toLowerCase().split(/\s+/).includes('allow-same-origin');
@@ -15706,6 +16754,7 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     for (const name of Object.keys(__obscuraCore.ops)) core.ops[name] = __obscuraCore.ops[name];
     delete child.__obscura_core_handoff;
     delete child.Deno;
+    delete child.__bootstrap;
     for (const name of ['__obscura_ua', '__obscura_platform', '__obscura_ua_platform',
                        '__obscura_ua_platform_version', '__obscura_stealth',
                        '__obscura_geo_lat', '__obscura_geo_lon']) {
@@ -15769,29 +16818,34 @@ function _resetIframeElement(element) {
 // here". Calling the frame's own postMessage would make the frame both sender
 // and receiver, losing the sender's origin and source.
 function _frameWindowFor(frameId) {
-  if (!frameId) return null;
+  if (frameId === _realmFrameId) return globalThis;
+  if (!frameId) return _remoteWindow(0);
   const real = globalThis.__obscura_frameObjects?.[frameId]?.window;
   const existing = globalThis.__obscura_frameWindows[frameId];
-  if (!real) return existing || _remoteWindows.get(frameId) || null;
+  if (!real) return existing || _remoteWindow(frameId);
   if (globalThis.__obscura_frameObjects[frameId].initial) return real;
   if (existing && existing.__obscura_wrapsRealm) return existing;
 
+  const parentId = Reflect.get(real, '__obscura_parentFrameId') || 0;
+  const contextId = __obscuraCore.ops.op_frame_context(frameId);
   const post = _markNative(function (data, targetOrigin, _transfer) {
-    _sendRealmMessage(frameId, data, targetOrigin);
+    _sendContextMessage(contextId, data, targetOrigin);
   });
   const win = new Proxy(real, {
     get(target, prop) {
       if (prop === 'postMessage') return post;
       if (prop === '__obscura_wrapsRealm') return true;
-      // The frame realm only holds stand-ins for the windows above it, and a
-      // stand-in is its own parent. Seen from here, the frame's parent is this
-      // window, so `contentWindow.parent === window` holds and a walk up the
-      // parent chain ends.
-      if (prop === 'parent') return globalThis;
+      // Message sources can be grandchildren. Resolve their actual parent in
+      // the caller's realm so replies keep both the recipient and sender.
+      if (prop === 'parent') return parentId === _realmFrameId
+        ? globalThis : (_frameWindowFor(parentId) || _remoteWindow(parentId));
       if (prop === 'top') return globalThis.top;
       // Not `receiver`: an accessor on a real global must run with the global
       // itself as `this`, not with this proxy.
       return Reflect.get(target, prop);
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value);
     },
     has(target, prop) {
       return prop === '__obscura_wrapsRealm' || Reflect.has(target, prop);
@@ -15802,7 +16856,7 @@ function _frameWindowFor(frameId) {
 }
 
 // The host calls this inside the target realm.
-globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, targetOrigin) {
+globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, targetOrigin, sourceContextId = -1) {
   // Enforce postMessage's targetOrigin against THIS (the receiving) realm's
   // origin, the same check a real browser does at delivery time. A mismatch
   // drops the message silently.
@@ -15810,7 +16864,8 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
   let data = null;
   try { data = JSON.parse(dataJson).v; } catch (_) {}
   // Who to reply to: the frame above, or one of the frames below.
-  const source = (globalThis.__obscura_frameId !== 0
+  const source = sourceContextId >= 0 ? _windowForContext(sourceContextId)
+    : (globalThis.__obscura_frameId !== 0
                   && sourceFrameId === globalThis.__obscura_parentFrameId)
     ? globalThis.parent
     : _frameWindowFor(sourceFrameId);
@@ -15819,12 +16874,25 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
     // postMessage, it did not dispatch this. Real embedders check the flag and
     // drop anything untrusted, so an untrusted event is not merely suspicious,
     // it is silently discarded and the widget waits forever.
-    globalThis.dispatchEvent(globalThis.__obscura_markTrusted(
+    _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
       new MessageEvent('message', { data, origin, source })));
   } catch (error) {
     console.error('message listener failed:', error && error.message || error);
   }
 };
+
+function _connectFrameContext(element) {
+  if (!element.isConnected || element.namespaceURI !== 'http://www.w3.org/1999/xhtml') return -1;
+  return __obscuraCore.ops.op_connect_frame(_realmFrameId, element._nid);
+}
+
+function _windowForContext(contextId) {
+  if (contextId === _realmContextId) return globalThis;
+  const owner = __obscuraCore.ops.op_frame_relation(contextId, 6, _realmFrameId, '');
+  if (owner >= 0) return _wrapEl(owner).contentWindow;
+  const frameId = __obscuraCore.ops.op_frame_relation(contextId, 5, 0, '');
+  return frameId < 0 ? _remoteContextWindow(contextId) : _frameWindowFor(frameId);
+}
 
 // A window in another browsing context, as seen from this one.
 //
@@ -15833,33 +16901,117 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
 // across origins anyway. Widgets use postMessage regardless, which is what it
 // is for.
 class _RemoteWindow {
-  constructor(frameId) {
-    Object.defineProperty(this, '_frameId', { value: frameId, enumerable: false });
+  postMessage(data, targetOrigin, _transfer) {
+    _sendContextMessage(_remoteContextId(this), data, targetOrigin);
   }
-  postMessage(data, targetOrigin, _transfer) { _sendRealmMessage(this._frameId, data, targetOrigin); }
-  get self() { return this; }
-  get window() { return this; }
-  get frames() { return this; }
-  get parent() { return this; }
-  get top() { return this; }
+  get self() { return this.closed ? null : this; }
+  get window() { return this.closed ? null : this; }
+  get frames() { return this.closed ? null : this; }
+  get parent() {
+    const id = __obscuraCore.ops.op_frame_relation(_remoteContextId(this), 1, 0, '');
+    return id < 0 ? null : _windowForContext(id);
+  }
+  get top() { return this.closed ? null : _windowForContext(0); }
   get opener() { return null; }
-  get closed() { return false; }
-  get length() { return 0; }
+  get closed() { return __obscuraCore.ops.op_frame_relation(_remoteContextId(this), 4, 0, '') !== 1; }
+  get length() { return __obscuraCore.ops.op_frame_relation(_remoteContextId(this), 0, 0, ''); }
   focus() {}
   blur() {}
   close() {}
 }
 _markNative(_RemoteWindow.prototype.postMessage);
 
+const _remoteContextIds = new WeakMap();
+function _remoteContextId(window) {
+  const id = _remoteContextIds.get(window);
+  if (id === undefined) throw new TypeError('Illegal invocation');
+  return id;
+}
+function _remoteIndex(property) {
+  return typeof property === 'string' && /^(0|[1-9][0-9]*)$/.test(property)
+    && Number(property) < 4294967295;
+}
+function _remoteChild(id, property) {
+  if (typeof property !== 'string') return -1;
+  return _remoteIndex(property)
+    ? __obscuraCore.ops.op_frame_relation(id, 2, Number(property), '')
+    : __obscuraCore.ops.op_frame_relation(id, 3, 0, property);
+}
+function _remoteAllowed(property) {
+  return property !== 'constructor' && Object.prototype.hasOwnProperty.call(_RemoteWindow.prototype, property);
+}
+const _remoteFallbacks = ['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable];
+function _remoteAccessError() {
+  return new DOMException('Blocked cross-origin Window access', 'SecurityError');
+}
+const _remoteWindowProxyHandler = {
+  getPrototypeOf() { return null; },
+  setPrototypeOf() { throw _remoteAccessError(); },
+  defineProperty() { throw _remoteAccessError(); },
+  deleteProperty() { throw _remoteAccessError(); },
+  set() { throw _remoteAccessError(); },
+  preventExtensions() { throw _remoteAccessError(); },
+  get(target, prop, receiver) {
+    if (_remoteAllowed(prop)) return Reflect.get(target, prop, receiver);
+    if (prop === '__obscura_wrapsRealm') return false;
+    const child = _remoteChild(_remoteContextId(target), prop);
+    if (child >= 0) return _windowForContext(child);
+    if (_remoteFallbacks.includes(prop)) return undefined;
+    throw _remoteAccessError();
+  },
+  has(target, prop) {
+    if (_remoteAllowed(prop) || (typeof prop === 'symbol' && _remoteFallbacks.includes(prop))) return true;
+    if (_remoteIndex(prop) && _remoteChild(_remoteContextId(target), prop) >= 0) return true;
+    throw _remoteAccessError();
+  },
+  ownKeys(target) {
+    const count = __obscuraCore.ops.op_frame_relation(_remoteContextId(target), 0, 0, '');
+    return [...Array.from({length:count}, (_, index) => String(index)),
+      ...Object.getOwnPropertyNames(_RemoteWindow.prototype).filter(_remoteAllowed), ..._remoteFallbacks];
+  },
+  getOwnPropertyDescriptor(target, prop) {
+    const receiver = _remoteContextWindow(_remoteContextId(target));
+    return {value:receiver[prop], writable:false, enumerable:_remoteIndex(prop), configurable:true};
+  },
+};
+
 const _remoteWindows = new Map();
-function _remoteWindow(frameId) {
-  let win = _remoteWindows.get(frameId);
+const _remoteWindowFinalizer = new FinalizationRegistry(({id, reference}) => {
+  if (_remoteWindows.get(id) === reference) _remoteWindows.delete(id);
+});
+function _remoteContextWindow(contextId) {
+  if (contextId === _realmContextId) return globalThis;
+  let win = _remoteWindows.get(contextId)?.deref();
   if (!win) {
-    win = new _RemoteWindow(frameId);
-    _remoteWindows.set(frameId, win);
+    const target = new _RemoteWindow();
+    win = new Proxy(target, _remoteWindowProxyHandler);
+    _remoteContextIds.set(target, contextId);
+    _remoteContextIds.set(win, contextId);
+    const reference = new WeakRef(win);
+    _remoteWindows.set(contextId, reference);
+    _remoteWindowFinalizer.register(win, {id:contextId, reference});
   }
   return win;
 }
+function _remoteWindow(frameId) {
+  const contextId = __obscuraCore.ops.op_frame_context(frameId);
+  return contextId < 0 ? null : _remoteContextWindow(contextId);
+}
+
+Object.defineProperty(globalThis, 'closed', {
+  get() { return __obscuraCore.ops.op_frame_relation(_realmContextId, 4, 0, '') !== 1; },
+  enumerable:true, configurable:true,
+});
+let _windowName = '';
+Object.defineProperty(globalThis, 'name', {
+  get() { return _realmContextId === 0 ? _windowName : __obscuraCore.ops.op_frame_name(_realmContextId, undefined); },
+  set(value) {
+    const name = `${value}`;
+    if (_realmContextId === 0) _windowName = name;
+    else __obscuraCore.ops.op_frame_name(_realmContextId, name);
+  },
+  enumerable:true, configurable:true,
+});
 
 // Installs `parent` and `top` for a framed document. Called from
 // __obscura_init, before any of the document's own scripts run: `parent ===
@@ -15957,6 +17109,7 @@ class _IframeWindow {
     }
   }
   dispatchEvent(event) {
+    _demoteAuthorEvent(event);
     const handlers = this._listeners?.[event?.type] || [];
     for (const h of handlers) { try { h.call(this, event); } catch(e) {} }
     return true;
@@ -16088,7 +17241,7 @@ class _Canvas2D {
         this._buf.byteOffset,
         this._buf.byteLength,
       );
-      if (!register(this.canvas._nid, this._w, this._h, bytes)) {
+      if (!register(this.canvas._nid, this._w, this._h, bytes, _realmFrameId)) {
         throw new RangeError('Canvas backing store allocation failed');
       }
     }
@@ -16099,7 +17252,7 @@ class _Canvas2D {
     queueMicrotask(() => {
       this._damageQueued = false;
       const damage = __obscuraCore.ops.op_canvas_paint_damage;
-      if (typeof damage === 'function') damage(this.canvas._nid);
+      if (typeof damage === 'function') damage(this.canvas._nid, _realmFrameId);
     });
   }
   _parseColor(css) {
@@ -16786,39 +17939,57 @@ const WORKER_GLOBALS = [
 
 globalThis.Worker = class Worker {
   constructor(url) {
+    if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
+    url = `${url}`;
+    // Stored blob URLs are already canonical; avoid reparsing each worker's source.
+    if (!url.startsWith('blob:') || globalThis.__blobStore?.[url] === undefined) {
+      url = _urlResolveOp(url, _documentBase() || 'about:blank');
+      if (!url) throw new TypeError("Failed to construct 'Worker': Invalid URL");
+    }
     this.onmessage = null;
     this.onerror = null;
     this._terminated = false;
     this._listeners = {};
     this._scope = null;
+    this._url = url;
     this._pendingMessages = [];
     const worker = this;
 
-    let resolvedUrl = url;
-    if (typeof url === 'string') {
-      const blob = globalThis.__blobStore?.[url];
-      if (blob) {
-        worker._code = blob;
-        // Auto-start on next tick so caller can set onmessage first.
-        setTimeout(() => worker._autoRun(), 0);
-        return;
-      }
-      // Resolve relative URLs against the current page.
-      if (!url.startsWith('http') && !url.startsWith('blob:') && !url.startsWith('data:')) {
-        try { resolvedUrl = new URL(url, globalThis.location?.href || '').href; } catch(e) {}
-      }
-      (async () => {
-        try {
-          const resp = await fetch(resolvedUrl);
-          worker._code = await resp.text();
-          if (!worker._terminated) worker._autoRun();
-        } catch(e) { if (worker.onerror) worker.onerror(e); }
-      })();
+    const blob = globalThis.__blobStore?.[url];
+    if (blob) {
+      worker._code = blob;
+      // Auto-start on next tick so caller can set onmessage first.
+      setTimeout(() => worker._autoRun(), 0);
+      return;
     }
+    (async () => {
+      try {
+        const resp = await fetch(url);
+        worker._url = resp.url || url;
+        worker._code = await resp.text();
+        if (!worker._terminated) worker._autoRun();
+      } catch(e) { if (worker.onerror) worker.onerror(e); }
+    })();
   }
   _makeScope() {
     const worker = this;
+    const workerUrl = worker._url;
+    const URLImpl = globalThis.URL;
+    const fetchImpl = globalThis.fetch;
+    const RequestImpl = globalThis.Request;
+    let workerLocation;
     const scope = {
+      get location() {
+        if (!workerLocation) {
+          const parsed = new URLImpl(workerUrl);
+          workerLocation = {};
+          for (const name of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) {
+            Object.defineProperty(workerLocation, name, {value:parsed[name], enumerable:true});
+          }
+          Object.defineProperty(workerLocation, 'toString', {value:_markNative({toString() { return parsed.href; }}.toString)});
+        }
+        return workerLocation;
+      },
       onmessage: null,
       WorkerGlobalScope: function WorkerGlobalScope() {},
       DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
@@ -16847,11 +18018,32 @@ globalThis.Worker = class Worker {
       clearInterval: globalThis.clearInterval,
       scheduler: globalThis.scheduler,
       Scheduler: globalThis.Scheduler,
-      fetch: globalThis.fetch,
+      // Only URL resolution is worker-local; transport and its security policy stay shared.
+      fetch(input, init = {}) {
+        try {
+          return fetchImpl.call(this, input instanceof RequestImpl ? input : new URLImpl(input, workerUrl).href, init);
+        } catch (error) { return Promise.reject(error); }
+      },
       console: globalThis.console,
       performance: globalThis.performance,
-      location: globalThis.location,
     };
+    _markNative(Object.getOwnPropertyDescriptor(scope, 'location').get);
+    Object.defineProperty(scope, 'Request', {value:class Request extends RequestImpl {
+      constructor(input, init = {}) {
+        super(input instanceof RequestImpl ? input : new URLImpl(input, workerUrl).href, init);
+      }
+      clone() { return Object.setPrototypeOf(super.clone(), Request.prototype); }
+    }, writable:true, configurable:true});
+    Object.defineProperty(scope, 'Worker', {value:class Worker extends globalThis.Worker {
+      constructor(url, ...options) {
+        if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
+        super(new URLImpl(url, workerUrl).href, ...options);
+      }
+    }, writable:true, configurable:true});
+    _markNative(scope.fetch);
+    _markNative(scope.Request);
+    _markNative(scope.Request.prototype.clone);
+    _markNative(scope.Worker);
     scope.self = scope;
     // A worker global carries the ECMAScript builtins and the worker-visible
     // web APIs as properties. Bare identifiers already resolved through the
@@ -17043,7 +18235,7 @@ globalThis.focus = function() {}; _markNative(globalThis.focus);
 globalThis.blur = function() {}; _markNative(globalThis.blur);
 globalThis.print = function() {}; _markNative(globalThis.print);
 globalThis.alert = function() {}; _markNative(globalThis.alert);
-globalThis.confirm = function() { return true; }; _markNative(globalThis.confirm);
+globalThis.confirm = function() { return false; }; _markNative(globalThis.confirm);
 globalThis.prompt = function() { return null; }; _markNative(globalThis.prompt);
 globalThis.open = function() { return null; }; _markNative(globalThis.open);
 globalThis.close = function() {}; _markNative(globalThis.close);
@@ -17459,6 +18651,13 @@ if (!globalThis.crypto.subtle) {
       throw new DOMException(String((e && e.message) || e), "OperationError");
     }
   }
+  async function runOpAsync(fn) {
+    try { return await fn(); }
+    catch (e) {
+      if (e instanceof DOMException) throw e;
+      throw new DOMException(String((e && e.message) || e), "OperationError");
+    }
+  }
 
   // The JWK `alg` of an AES or HMAC key, or undefined for the others.
   function jwkAlg(key, bytes) {
@@ -17801,7 +19000,7 @@ if (!globalThis.crypto.subtle) {
         const hash = normalizeHash(alg.hash);
         const salt = toBytes(alg.salt);
         const iterations = alg.iterations >>> 0;
-        return bufferOf(runOp(() => __obscuraCore.ops.op_subtle_pbkdf2(hash, bytes, salt, iterations, lenBytes)));
+        return bufferOf(await runOpAsync(() => __obscuraCore.ops.op_subtle_pbkdf2(hash, bytes, salt, iterations, lenBytes)));
       }
       if (alg.name === "HKDF") {
         const hash = normalizeHash(alg.hash);
@@ -18035,7 +19234,7 @@ if (typeof FileReader === 'undefined') {
     }
     addEventListener(t, fn) { if (typeof fn === "function") (this._listeners[t] = this._listeners[t] || []).push(fn); }
     removeEventListener(t, fn) { const ls = this._listeners[t]; if (ls) { const i = ls.indexOf(fn); if (i >= 0) ls.splice(i, 1); } }
-    dispatchEvent() { return true; }
+    dispatchEvent(event) { _demoteAuthorEvent(event); return true; }
   };
   globalThis.FileReader.EMPTY = 0; globalThis.FileReader.LOADING = 1; globalThis.FileReader.DONE = 2;
   Object.assign(globalThis.FileReader.prototype, { EMPTY: 0, LOADING: 1, DONE: 2 });
@@ -18066,6 +19265,7 @@ function _makeListenerBox(self) {
     if (i >= 0) bucket.splice(i, 1);
   };
   self.dispatchEvent = function (event) {
+    _demoteAuthorEvent(event);
     const bucket = map.get(event.type);
     if (!bucket) return true;
     for (const fn of bucket.slice()) {
@@ -18212,7 +19412,7 @@ if (typeof BroadcastChannel === 'undefined') {
     }
     dispatchEvent(event) {
       stateFor(this);
-      return _eventTargetDispatch(this, event);
+      return _eventTargetDispatch(this, event, true);
     }
     postMessage(message) {
       const state = stateFor(this);
@@ -18298,7 +19498,7 @@ globalThis.MediaQueryList = class MediaQueryList {
   removeListener(callback) { this.removeEventListener('change', callback); }
   addEventListener(type, callback, options) { _eventTargetAdd(this, type, callback, options); }
   removeEventListener(type, callback, options) { _eventTargetRemove(this, type, callback, options); }
-  dispatchEvent(event) { return _eventTargetDispatch(this, event); }
+  dispatchEvent(event) { return _eventTargetDispatch(this, event, true); }
   get [Symbol.toStringTag]() { return 'MediaQueryList'; }
 };
 Object.setPrototypeOf(MediaQueryList.prototype, EventTarget.prototype);
@@ -18911,10 +20111,10 @@ const _installCaretGeometry = (function _installCaretGeometry() {
     _markNative(descriptor.value || descriptor.get);
   }
   _markNative(CaretPosition);
-  function nativeCaret(receiver, x, y) {
+  function nativeCaret(receiver, x, y, rescopeShadow = false) {
     if (receiver !== globalThis.document && !(receiver instanceof Document)) throw new TypeError('Illegal invocation');
     if (receiver._nid !== globalThis.document?._nid) return null;
-    const raw = __obscuraCore.ops.op_layout_caret(x, y, _realmFrameId);
+    const raw = __obscuraCore.ops.op_layout_caret(x, y, _realmFrameId, rescopeShadow);
     if (!raw) return null;
     const [nid, offset] = JSON.parse(raw);
     const node = _wrap(nid);
@@ -18924,7 +20124,8 @@ const _installCaretGeometry = (function _installCaretGeometry() {
     const method = _documentRealmMember(this, 'caretRangeFromPoint');
     if (method) return Reflect.apply(method, this, [x, y]);
     // The legacy Chromium extension takes optional signed integer coordinates.
-    const state = nativeCaret(this, +x | 0, +y | 0);
+    // Rescope before wrapping native hits, including closed shadow descendants.
+    const state = nativeCaret(this, +x | 0, +y | 0, true);
     if (!state) return null;
     const range = new Range();
     // Widget value offsets are not DOM Range boundaries. The legacy API
@@ -18986,16 +20187,37 @@ const _installCaretGeometry = (function _installCaretGeometry() {
 
 // Capture late-defined members too, before page code can replace them.
 const _nativeElementClick = Element.prototype.click;
+const _nativeDocumentUrl = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Document.prototype, 'URL').get);
+const _nativeNodeBaseUri = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Node.prototype, 'baseURI').get);
 const _documentMembers = Object.freeze(Object.fromEntries([
-  ...['URL', 'defaultView', 'readyState', 'compatMode', 'contentType', 'getElementById', 'querySelector', 'querySelectorAll', 'open', 'write', 'close', 'elementFromPoint', 'elementsFromPoint', 'queryCommandSupported'].map(name => {
+  ...['documentElement', 'head', 'body', 'URL', 'defaultView', 'readyState', 'compatMode', 'contentType', 'getElementById', 'querySelector', 'querySelectorAll', 'open', 'write', 'close', 'elementFromPoint', 'elementsFromPoint', 'queryCommandSupported'].map(name => {
     const descriptor = Object.getOwnPropertyDescriptor(Document.prototype, name);
     return [name, descriptor.value || descriptor.get];
   }),
   ['activateElement', function(trusted) {
     return _nativeElementClick.call(this, trusted ? _TRUSTED_ACTIVATION : undefined);
   }],
+  ['dispatchDomEvent', function(event, authorDispatch) { return _domEventDispatch(this, event, authorDispatch); }],
   ['checkVisibility', Element.prototype.checkVisibility],
   ['elementStyle', function() { return _elementStyle(this); }],
+  ['selectOptions', _selectOptionsMember],
+  ['formOwner', _formOwnerMember],
+  ['formControls', _formControlsMember],
+  ['validateSelect', _validateSelectMember],
+  ['optionIndex', _optionIndexMember],
+  ['tableMember', _tableRealmDispatch],
+  ['tableElementTag', _tableElementTagMember],
+  ['domNodeReference', function() {
+    const nid = this._nid;
+    if (_nodeCacheGet(nid) !== this) throw new TypeError('Not a current DOM node');
+    const doc = _nodeDocumentOf(this);
+    const url = doc === document && globalThis.__virtualUrl || _nativeDocumentUrl(doc);
+    return [nid, url, _nativeNodeBaseUri(this)];
+  }],
+  ['windowOrigin', _windowOriginDescriptor.get],
+  ['setWindowOrigin', _windowOriginDescriptor.set],
+  ['getEventHandler', _eventHandlerGet],
+  ['setEventHandler', _eventHandlerSet],
 ]));
 
 globalThis.__obscura_init_frames = function() {
@@ -19014,9 +20236,13 @@ globalThis.__obscura_init_frames = function() {
 
 };
 
-globalThis.__obscura_init = (function() {
+globalThis.__obscura_init = (function(skipFrames) {
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
+  _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
+  _formCacheEpoch = null;
+  _formOwnerSnapshots = new WeakMap();
+  _formControlSnapshots = new WeakMap();
   _scriptingEnabled = _domParse('scripting_enabled') !== false;
   _sandboxOpaqueOrigin = _domParse('sandbox_opaque_origin') === true;
   globalThis.__obscura_update_media_preferences();
@@ -19051,6 +20277,8 @@ globalThis.__obscura_init = (function() {
   const previousWindowNames = new Set(_windowNamedPropertyNames);
   _registerWindowNamedTree(document.documentElement);
   _reconcileWindowNamedProperties(previousWindowNames);
+  // Materialize only parser images whose HTML handlers observe completion.
+  document.querySelectorAll('img[onload],img[onerror]');
 
   const scr = _fp('screen');
   const sw = Number.isFinite(globalThis.__obscura_screen_w) && globalThis.__obscura_screen_w > 0
@@ -19108,7 +20336,7 @@ globalThis.__obscura_init = (function() {
   // wrongly changes everything after it.
   _installFramingRelationships();
 
-  if (JSON.parse(__obscuraCore.ops.op_frame_preload_scripts()).length === 0) globalThis.__obscura_init_frames();
+  if (!skipFrames && JSON.parse(__obscuraCore.ops.op_frame_preload_scripts()).length === 0) globalThis.__obscura_init_frames();
 
   // Hide internals (_*, obscura, Obscura). The set of keys is static at
   // snapshot-build time, so we precompute it ONCE below (after this
@@ -19584,32 +20812,51 @@ if (!Element.prototype.setSelectionRange) {
   _markNative(Element.prototype.setSelectionRange);
 }
 
-// Element.prototype.setRangeText - replace selection with text
+// Element.prototype.setRangeText - replace selected text, preserving the
+// selection around edits as HTMLInputElement/HTMLTextAreaElement do.
 if (!Element.prototype.setRangeText) {
   Element.prototype.setRangeText = function setRangeText(replacement, start, end, selectMode) {
-    const val = this.value;
-    if (!val) return;
-    const strVal = String(val);
-    start = start === undefined ? (this.selectionStart ?? 0) : Math.max(0, parseInt(start, 10) || 0);
-    end = end === undefined ? (this.selectionEnd ?? 0) : Math.max(0, parseInt(end, 10) || 0);
-    const newValue = strVal.slice(0, start) + String(replacement) + strVal.slice(end);
-    this.value = newValue;
-    selectMode = selectMode || 'preserve';
-    if (selectMode === 'select') {
-      const replLen = String(replacement).length;
-      _ns_selectionStart.set(this, start);
-      _ns_selectionEnd.set(this, start + replLen);
-      _ns_selectionDir.set(this, 'none');
-    } else if (selectMode === 'start') {
-      _ns_selectionStart.set(this, start);
-      _ns_selectionEnd.set(this, start);
-      _ns_selectionDir.set(this, 'none');
-    } else if (selectMode === 'end') {
-      const replLen = String(replacement).length;
-      _ns_selectionStart.set(this, start + replLen);
-      _ns_selectionEnd.set(this, start + replLen);
-      _ns_selectionDir.set(this, 'none');
+    const tag = this.localName;
+    const inputType = tag === 'input' ? (this.getAttribute('type') || 'text').toLowerCase() : '';
+    if (tag !== 'textarea' && !(tag === 'input' &&
+        !_INPUT_NO_SELECTION_TYPES.has(inputType))) {
+      throw new DOMException('This input element does not support text selection.', 'InvalidStateError');
     }
+    if (arguments.length < 1 || arguments.length === 2)
+      throw new TypeError("Failed to execute 'setRangeText': invalid number of arguments");
+    const mode = selectMode === undefined ? 'preserve' : String(selectMode);
+    if (!['select', 'start', 'end', 'preserve'].includes(mode))
+      throw new TypeError("Failed to execute 'setRangeText': invalid selection mode");
+    const value = String(this.value ?? '');
+    const text = String(replacement);
+    let lo = arguments.length < 3 ? (this.selectionStart ?? 0) : (+start >>> 0);
+    let hi = arguments.length < 3 ? (this.selectionEnd ?? 0) : (+end >>> 0);
+    if (lo > hi) throw new DOMException('Start is greater than end.', 'IndexSizeError');
+    lo = Math.min(lo, value.length);
+    hi = Math.min(hi, value.length);
+    const beforeStart = Math.min(this.selectionStart ?? 0, value.length);
+    const beforeEnd = Math.min(this.selectionEnd ?? 0, value.length);
+    this.value = value.slice(0, lo) + text + value.slice(hi);
+    const afterEnd = lo + text.length;
+    const delta = text.length - (hi - lo);
+    let selectionStart = beforeStart;
+    let selectionEnd = beforeEnd;
+    if (mode === 'select') {
+      selectionStart = lo;
+      selectionEnd = afterEnd;
+    } else if (mode === 'start') {
+      selectionStart = selectionEnd = lo;
+    } else if (mode === 'end') {
+      selectionStart = selectionEnd = afterEnd;
+    } else {
+      // Preserve offsets before the replaced range, shift offsets after it,
+      // and collapse selection endpoints that intersect the replaced text.
+      if (selectionStart > hi) selectionStart += delta;
+      else if (selectionStart > lo) selectionStart = lo;
+      if (selectionEnd > hi) selectionEnd += delta;
+      else if (selectionEnd > lo) selectionEnd = afterEnd;
+    }
+    this.setSelectionRange(selectionStart, selectionEnd, 'forward');
   };
   _markNative(Element.prototype.setRangeText);
 }

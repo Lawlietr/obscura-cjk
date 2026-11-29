@@ -63,18 +63,35 @@ tar xzf obscura-aarch64-macos-cjk.tar.gz
 curl -LO https://github.com/Lawlietr/obscura-cjk/releases/latest/download/obscura-x86_64-macos-cjk.tar.gz
 tar xzf obscura-x86_64-macos-cjk.tar.gz
 
-# Windows
-Download the `.zip` from the releases page and extract it manually.
+### Windows
+
+x86_64 Windows only (no 32-bit build).
+
+Download `obscura-x86_64-windows.zip` from
+[Releases](https://github.com/h4ckf0r0day/obscura/releases),
+extract it, and add the folder to your PATH. Keep the bundled runtime DLLs beside
+both executables. No C++ build tools are required.
+
+Alternatively, with [Scoop](https://scoop.sh/) installed:
+
+```powershell
+# Direct manifest install (available once this change merges to main):
+scoop install https://raw.githubusercontent.com/h4ckf0r0day/obscura/main/scoop/obscura.json
 ```
 
 No Chrome, no Node.js, no dependencies. Release archives include both
-`obscura` and `obscura-worker`; keep them in the same directory for the
-parallel `scrape` command.
+`obscura` and `obscura-worker`: manual zip installs should keep both in
+the same directory for the parallel `scrape` command; scoop handles
+placement automatically (both binaries land in the app dir with shims
+on PATH).
 
 | Archive suffix | Rendering | Stealth transport | Embedded CJK |
 |----------------|-----------|-------------------|--------------|
 | `-cjk` | Yes | No | Yes |
 | `-cjk-stealth` | Yes | Yes | Yes |
+
+The scoop install pulls the default variant (rendering, no stealth). For
+stealth on Windows, download the `-stealth` archive manually.
 
 Linux release builds target Ubuntu 22.04 so the downloaded binary remains
 usable on common LTS servers with glibc 2.35+.
@@ -85,10 +102,15 @@ The multi-platform image (linux/amd64, linux/arm64) is published to GHCR by
 GitHub Actions on every `v*` tag; `latest` tracks the newest release:
 
 ```bash
-docker run -d --name obscura -p 127.0.0.1:9222:9222 ghcr.io/lawlietr/obscura-cjk:latest
+export OBSCURA_CDP_TOKEN="$(openssl rand -hex 32)"
+docker run -d --name obscura -p 127.0.0.1:9222:9222 \
+  -e OBSCURA_CDP_TOKEN \
+  ghcr.io/lawlietr/obscura-cjk:latest
 
 # Pin a specific release for reproducibility and easy rollback
-docker run -d --name obscura -p 127.0.0.1:9222:9222 ghcr.io/lawlietr/obscura-cjk:0.1.0-cjk
+docker run -d --name obscura -p 127.0.0.1:9222:9222 \
+  -e OBSCURA_CDP_TOKEN \
+  ghcr.io/lawlietr/obscura-cjk:0.4.0-cjk
 ```
 
 The repo's `docker-compose.yaml` deploys this image.
@@ -98,7 +120,9 @@ For local development, build it from this repo's `Dockerfile`:
 ```bash
 docker build -t obscura-cjk .
 
-docker run -d --name obscura -p 127.0.0.1:9222:9222 obscura-cjk
+docker run -d --name obscura -p 127.0.0.1:9222:9222 \
+  -e OBSCURA_CDP_TOKEN \
+  obscura-cjk
 ```
 
 Multi-stage build: V8 is compiled from source on a `rust:1-slim-bookworm`
@@ -120,6 +144,8 @@ services:
     ports:
       - "0.0.0.0:9222:9222"
     command: ["serve"]
+    environment:
+      - OBSCURA_CDP_TOKEN=<your-token>
 ```
 
 Then connect clients at `ws://localhost:9222/devtools/browser`.
@@ -184,7 +210,7 @@ The `cjk` feature embeds Noto Sans CJK SC/TC (SIL OFL) so Chinese and Japanese
 render without host fonts. It is optional, to keep the base binary ~30 MB
 smaller; the `-cjk` release archive and Docker image are built with it on.
 
-Requires Rust 1.75+ ([rustup.rs](https://rustup.rs)). First build takes ~5 min (V8 compiles from source, cached after).
+Requires current stable Rust ([rustup.rs](https://rustup.rs)). First build takes ~5 min (V8 compiles from source, cached after).
 The stealth build also compiles BoringSSL and generates bindings, so it needs
 CMake, Clang, and the libclang/LLVM development libraries. On Ubuntu/Debian:
 

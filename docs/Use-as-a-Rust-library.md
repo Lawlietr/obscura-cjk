@@ -12,7 +12,7 @@ anyhow = "1"
 The first build compiles V8 from source, so it is slow and needs the same build tools as [Build from source](Build-from-source.md). Pin a release tag for reproducible builds:
 
 ```toml
-obscura = { git = "https://github.com/Lawlietr/obscura-cjk", tag = "v0.2.0-cjk" }
+obscura = { git = "https://github.com/Lawlietr/obscura-cjk", tag = "v0.4.0-cjk" }
 ```
 
 ## Quickstart
@@ -21,7 +21,7 @@ obscura = { git = "https://github.com/Lawlietr/obscura-cjk", tag = "v0.2.0-cjk" 
 use obscura::Browser;
 use std::time::Duration;
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let browser = Browser::builder()
         .stealth(true)
@@ -95,7 +95,8 @@ page.settle(2000).await;   // let in-page fetch() calls resolve
 
 ### Active interception
 
-`enable_interception()` returns a channel of every JS `fetch()`/XHR request. Resolve each through its `resolver` to pass, block, mock, or rewrite it.
+`enable_interception()` returns a channel of intercepted navigation and JS
+`fetch()`/XHR requests. Resolve each through its `resolver` to pass, block, mock, or rewrite it.
 
 ```rust
 use obscura::{Browser, InterceptResolution};

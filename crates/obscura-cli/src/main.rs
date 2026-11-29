@@ -1352,6 +1352,7 @@ async fn run_fetch(
     // pages stay fast.
     settle_page(&mut page, wait_secs, wait_is_fixed).await;
 
+    #[cfg(feature = "render")]
     let mut deferred_eval_output = None;
     let initial_controlled_scroll = if eval_at_capture_boundary {
         controlled_scroll_request.as_ref().map(|(x, requested_y)| {
@@ -1396,6 +1397,7 @@ async fn run_fetch(
                 context.save_storage();
                 return Ok(());
             }
+            #[cfg(feature = "render")]
             if screenshot.is_some() {
                 deferred_eval_output = Some(result);
             }
@@ -1545,8 +1547,7 @@ async fn run_fetch(
                         }
                     }
                 }
-                println!(
-                    "{}",
+                print_stdout_line(
                     serde_json::json!({
                         "evaluation": result,
                         "controlledScroll": controlled_scroll_report,
@@ -1558,7 +1559,7 @@ async fn run_fetch(
                         },
                         "captureState": capture_state.unwrap_or(serde_json::Value::Null),
                     })
-                );
+                )?;
             }
             if !quiet {
                 eprintln!(
@@ -1807,6 +1808,19 @@ async fn run_batch_fetch(
     Ok(())
 }
 
+fn stdout_write_result(result: std::io::Result<()>) -> anyhow::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(anyhow::anyhow!("Failed to write to stdout: {}", error)),
+    }
+}
+
+fn print_stdout_line(content: impl std::fmt::Display) -> anyhow::Result<()> {
+    use std::io::Write;
+    stdout_write_result(writeln!(std::io::stdout().lock(), "{}", content))
+}
+
 async fn write_or_print(
     content: String,
     output: Option<&std::path::PathBuf>,
@@ -1816,7 +1830,7 @@ async fn write_or_print(
             .await
             .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", path.display(), e))?;
     } else {
-        println!("{}", content);
+        print_stdout_line(content)?;
     }
     Ok(())
 }
@@ -1833,14 +1847,8 @@ async fn write_or_print_bytes(
         // Write raw bytes to stdout — never println! (would append a newline
         // and break binary payloads like JPEG/PNG).
         let mut stdout = tokio::io::stdout();
-        stdout
-            .write_all(bytes)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to write to stdout: {}", e))?;
-        stdout
-            .flush()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to flush stdout: {}", e))?;
+        stdout_write_result(stdout.write_all(bytes).await)?;
+        stdout_write_result(stdout.flush().await)?;
     }
     Ok(())
 }

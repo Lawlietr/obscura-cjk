@@ -1,5 +1,6 @@
 target/
 .DS_Store
+*.log
 
 # Local Docker Compose override (contains secrets)
 docker-compose.yaml

@@ -42,10 +42,15 @@ Pull the published image (linux/amd64, linux/arm64; pushed by GitHub Actions
 on every `v*` tag; `latest` tracks the newest release):
 
 ```bash
-docker run -d --name obscura -p 127.0.0.1:9222:9222 ghcr.io/lawlietr/obscura-cjk:latest
+export OBSCURA_CDP_TOKEN="$(openssl rand -hex 32)"
+docker run -d --name obscura -p 127.0.0.1:9222:9222 \
+  -e OBSCURA_CDP_TOKEN \
+  ghcr.io/lawlietr/obscura-cjk:latest
 
 # Pin a specific release for reproducibility and easy rollback
-docker run -d --name obscura -p 127.0.0.1:9222:9222 ghcr.io/lawlietr/obscura-cjk:0.1.0-cjk
+docker run -d --name obscura -p 127.0.0.1:9222:9222 \
+  -e OBSCURA_CDP_TOKEN \
+  ghcr.io/lawlietr/obscura-cjk:0.4.0-cjk
 ```
 
 The repo's `docker-compose.yaml` deploys this image. For local development,
@@ -53,7 +58,9 @@ build from this repo's `Dockerfile`:
 
 ```bash
 docker build -t obscura-cjk .
-docker run -d --name obscura -p 127.0.0.1:9222:9222 obscura-cjk
+docker run -d --name obscura -p 127.0.0.1:9222:9222 \
+  -e OBSCURA_CDP_TOKEN \
+  obscura-cjk
 ```
 
 Multi-stage build on a `rust:1-slim-bookworm` builder stage; the runtime layer
@@ -63,6 +70,10 @@ The `cjk` feature is on, so CJK text renders out of the box
 The container runs as uid 65532, not root. A mounted `--storage-dir` must be
 writable by that uid or the cookie jar silently fails to persist; see
 [Run in production at scale](Run-in-production-at-scale.md#the-container-does-not-run-as-root).
+
+The container requires `OBSCURA_CDP_TOKEN` because it binds all container
+interfaces. Send that token in your CDP client's `Authorization: Bearer <token>`
+header. See [CDP authentication](Connect-Puppeteer-or-Playwright.md#authentication).
 
 The rendering release archives (`-cjk`, `-stealth`, and no suffix) and the
 Docker image include the rendering engine; the `-no-render` variants omit it.
