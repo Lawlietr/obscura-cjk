@@ -83,6 +83,20 @@ Obscura CJK fork (`Lawlietr/obscura-cjk`) 待辦追蹤。
 | 部署基底 | `debian:12-slim` 內 **0 個字型檔**，`load_system_fonts()` 掃不到東西 |
 | 我們發布的映像 | 映像內 **0 個字型檔**，但仍繪出 CJK（glyph 來自 binary 內嵌 face） |
 
+### 擱置｜上游 PR：canvas drawImage 修復（2026-12-11 評估）
+
+> fork 已有修復（commit 48857781，隨 v0.5.0-cjk 發布）。上游未修：
+> `drawImage` 只認 canvas 來源，HTMLImageElement 來源靜默不畫；
+> 相關 issue 只有 #1837（createImageBitmap 0x0，OPEN、無評論），
+> PR #1871 只修其尺寸、不碰 drawImage 像素。
+
+- [ ] 使用者決定（2026-12-11）：擱置、後續提醒。發 PR 前須先向使用者確認。
+- [ ] 上游 CONTRIBUTING 要求先開 issue 再發 PR（無 linked issue 的 PR 可能被關）。
+- [ ] PR 分支要從 upstream/main 重放補丁：#1720（straight-alpha compositing）
+      與 #1841（path clip）已改 drawImage 附近代碼，機械式 apply 會失敗。
+- [ ] 上游閘道：四種 build 配置、`nextest --features render`（無 cjk）、
+      obstacle course 33/33、render-repros（本機無 CHROME_BIN，chrome 側受限）。
+
 ### 中優先級｜PDF 可選取文字（upstream open PR #1391）
 
 > fork 目前 `Page.printToPDF` 是純 raster（`obscura-browser/src/pdf.rs`
