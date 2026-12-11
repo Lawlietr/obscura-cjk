@@ -472,5 +472,10 @@
     {"name": "functional percentage row retains its fixed math basis", "color": "#c2255c", "x": 20, "y": 100, "width": 300, "height": 20},
     {"name": "fixed percentage table keeps its first declared column", "color": "#e8590c", "x": 20, "y": 180, "width": 80, "height": 20},
     {"name": "fixed percentage table keeps its second declared column", "color": "#0b7285", "x": 100, "y": 180, "width": 120, "height": 20}
+  ],
+  "canvas-drawimg": [
+    {"name": "drawImage from an <img> source paints the canvas", "color": "#ff0000", "x": 20, "y": 20, "width": 64, "height": 64},
+    {"name": "canvas-to-canvas drawImage still works", "color": "#0000ff", "x": 120, "y": 20, "width": 64, "height": 64},
+    {"name": "fillRect control unaffected", "color": "#ff0000", "x": 220, "y": 20, "width": 64, "height": 64}
   ]
 }

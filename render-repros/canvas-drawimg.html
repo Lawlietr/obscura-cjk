@@ -1,0 +1,74 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>canvas drawImage from img</title>
+<style>
+  body { margin: 0; background: #fff; font: 12px monospace; }
+  canvas { position: absolute; }
+  #results { position: absolute; left: 20px; top: 120px; white-space: pre; }
+</style>
+</head>
+<body>
+<canvas id="c1" width="64" height="64" style="left:20px;top:20px"></canvas>
+<canvas id="c2" width="64" height="64" style="left:120px;top:20px"></canvas>
+<canvas id="c3" width="64" height="64" style="left:220px;top:20px"></canvas>
+<pre id="results">pending</pre>
+<script>
+// Battery mirrors the playwright comparison set (T1-T8). The three visible
+// canvases duplicate T2/T3/T1 for screenshot checks; the JSON text in #results
+// is the machine-readable half read back with `fetch --dump text`.
+const RED_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==';
+function px(ctx, x, y) { return Array.from(ctx.getImageData(x, y, 1, 1).data); }
+async function run() {
+  const out = {};
+  // T1 fillRect control
+  const a = document.createElement('canvas'); a.width = 8; a.height = 8;
+  const ax = a.getContext('2d'); ax.fillStyle = 'red'; ax.fillRect(0, 0, 8, 8);
+  out.t1_fillRect = px(ax, 0, 0);
+  // T2 img data URI -> drawImage scaled (the core case)
+  const img = new Image(); img.src = RED_PNG; await img.decode();
+  const b = document.createElement('canvas'); b.width = 8; b.height = 8;
+  const bx = b.getContext('2d'); bx.clearRect(0, 0, 8, 8); bx.drawImage(img, 0, 0, 8, 8);
+  out.t2_img_drawImage = px(bx, 1, 1);
+  out.t2_img_state = { complete: img.complete, w: img.width, h: img.height };
+  // T3 canvas -> canvas control
+  const c = document.createElement('canvas'); c.width = 4; c.height = 4;
+  const cx = c.getContext('2d'); cx.fillStyle = 'blue'; cx.fillRect(0, 0, 4, 4);
+  const d = document.createElement('canvas'); d.width = 4; d.height = 4;
+  d.getContext('2d').drawImage(c, 0, 0, 4, 4);
+  out.t3_canvas_drawImage = px(d.getContext('2d'), 1, 1);
+  // T4 three-arg form: natural size at the origin
+  const e = document.createElement('canvas'); e.width = 8; e.height = 8;
+  const ex = e.getContext('2d'); ex.drawImage(img, 0, 0);
+  out.t4_three_arg = px(ex, 0, 0);
+  // T5 crop + scale: source pixel (0,0) blown up to 4x4
+  const f = document.createElement('canvas'); f.width = 4; f.height = 4;
+  const fx = f.getContext('2d'); fx.drawImage(img, 0, 0, 1, 1, 0, 0, 4, 4);
+  out.t5_crop_scale = px(fx, 2, 2);
+  // T6 toDataURL after an img draw
+  out.t6_toDataURL_prefix = b.toDataURL('image/png').slice(0, 22);
+  // T7 image not loaded yet: silent no-draw (Chromium parity)
+  const g = document.createElement('canvas'); g.width = 4; g.height = 4;
+  const gx = g.getContext('2d');
+  const late = new Image(); late.src = RED_PNG;
+  gx.drawImage(late, 0, 0, 4, 4);
+  out.t7_unloaded_silent = px(gx, 1, 1);
+  // T8 five-arg form with sx=sy=0
+  const h = document.createElement('canvas'); h.width = 4; h.height = 4;
+  const hx = h.getContext('2d'); hx.drawImage(img, 0, 0, 2, 2);
+  out.t8_five_arg = px(hx, 1, 1);
+  // Visible canvases for screenshot checks
+  const c1 = document.getElementById('c1').getContext('2d');
+  c1.drawImage(img, 0, 0, 2, 2, 0, 0, 64, 64);
+  const src = document.createElement('canvas'); src.width = 64; src.height = 64;
+  const sx2 = src.getContext('2d'); sx2.fillStyle = 'blue'; sx2.fillRect(0, 0, 64, 64);
+  document.getElementById('c2').getContext('2d').drawImage(src, 0, 0, 64, 64);
+  const c3 = document.getElementById('c3').getContext('2d');
+  c3.fillStyle = 'red'; c3.fillRect(0, 0, 64, 64);
+  document.getElementById('results').textContent = JSON.stringify(out, null, 1);
+}
+run().catch(e => { document.getElementById('results').textContent = 'ERROR ' + e; });
+</script>
+</body>
+</html>

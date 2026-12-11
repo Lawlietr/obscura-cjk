@@ -17199,6 +17199,26 @@ globalThis.__ariaQuerySelector = function(root, selector) { return null; };
 globalThis.__ariaQuerySelectorAll = async function*(root, selector) { /* yields nothing */ };
 const _MAX_CANVAS_DIMENSION = 32767;
 const _MAX_CANVAS_PIXELS = 67108864;
+// Decoded intrinsic-size RGBA for an <img> drawImage source, cached per image
+// request. The op is cache-only: it returns null when the image is not loaded,
+// not cached, or not decodable, and drawImage then draws nothing (Chromium's
+// behavior for an unavailable source).
+function _imageSourcePixels(img) {
+  if (img._imagePixels && img._imagePixelsRequest === img._imageRequest) return img._imagePixels;
+  const op = __obscuraCore.ops.op_image_rgba;
+  if (typeof op !== 'function') return null;
+  let parsed;
+  try { parsed = JSON.parse(op(img._nid >>> 0, _realmFrameId)); }
+  catch (_error) { return null; }
+  if (!parsed || !parsed.ok) return null;
+  const binary = atob(parsed.rgba);
+  const data = new Uint8ClampedArray(binary.length);
+  for (let i = 0; i < binary.length; i++) data[i] = binary.charCodeAt(i);
+  img._imagePixels = { width: parsed.width, height: parsed.height, data };
+  img._imagePixelsRequest = img._imageRequest;
+  return img._imagePixels;
+}
+
 class _Canvas2D {
   constructor(canvas) {
     this.canvas = canvas;
@@ -17401,6 +17421,24 @@ class _Canvas2D {
           if (srcX >= 0 && srcX < src._w && srcY >= 0 && srcY < src._h) {
             const srcIdx = (srcY * src._w + srcX) * 4;
             this._setPixel(dx+px, dy+py, src._buf[srcIdx], src._buf[srcIdx+1], src._buf[srcIdx+2], src._buf[srcIdx+3]);
+          }
+        }
+      }
+    } else if (img && img._imageRequest !== undefined) {
+      // HTMLImageElement source: blit the decoded RGBA rows the cache op hands
+      // back. Nearest-neighbor sampling matches the canvas source path above.
+      const src = _imageSourcePixels(img);
+      if (src) {
+        dx = dx ?? sx; dy = dy ?? sy; dw = dw ?? (sw ?? src.width); dh = dh ?? (sh ?? src.height);
+        for (let py = 0; py < dh; py++) {
+          for (let px = 0; px < dw; px++) {
+            const srcX = Math.floor((sx||0) + px * (sw||src.width) / dw);
+            const srcY = Math.floor((sy||0) + py * (sh||src.height) / dh);
+            if (srcX >= 0 && srcX < src.width && srcY >= 0 && srcY < src.height) {
+              const srcIdx = (srcY * src.width + srcX) * 4;
+              const d = src.data;
+              this._setPixel(dx+px, dy+py, d[srcIdx], d[srcIdx+1], d[srcIdx+2], d[srcIdx+3]);
+            }
           }
         }
       }

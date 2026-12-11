@@ -561,6 +561,18 @@ impl RenderResourceCache {
         )
     }
 
+    /// Retained bytes for an HTML image request under the same resource
+    /// identity paint uses (URL plus credential profile). Cache-only: this
+    /// never opens a transport. The JS canvas `drawImage` path uses it to blit
+    /// a decoded `<img>` without re-fetching; a miss means the image is not
+    /// available yet and the caller draws nothing.
+    pub fn cached_image_bytes(&self, url: &str, profile: ImageRequestProfile) -> Option<Arc<[u8]>> {
+        match self.entries.get(&image_resource_key(url, profile)) {
+            Some(CachedResource::Bytes { bytes, .. }) => Some(bytes.clone()),
+            _ => None,
+        }
+    }
+
     pub fn has_live_image_outcome(&self, url: &str, profile: ImageRequestProfile) -> bool {
         let key = image_resource_key(url, profile);
         if matches!(self.entries.get(&key), Some(CachedResource::Missing(_)))
@@ -8014,22 +8026,28 @@ fn fetch_bytes_with_kind(
     cache: &mut RenderResourceCache,
     is_font: bool,
 ) -> Option<Arc<[u8]>> {
-    if let Some(rest) = src.strip_prefix("data:") {
-        let comma_idx = rest.find(',')?;
-        let (meta, data) = (&rest[..comma_idx], &rest[comma_idx + 1..]);
-        // Data-backed SVGs and web fonts may be base64 or percent-escaped.
-        // Decode from the encoding label rather than assuming every data URI
-        // is base64.
-        let bytes = if meta.contains("base64") {
-            use base64::Engine;
-            base64::engine::general_purpose::STANDARD.decode(data).ok()
-        } else {
-            Some(percent_decode(data))
-        }?;
-        return Some(Arc::from(bytes));
+    if src.starts_with("data:") {
+        return data_uri_bytes(src);
     }
     let resolved = resolve_resource_url(src, base_url)?;
     cache.get_or_load(&resolved, is_font)
+}
+
+/// Bytes a `data:` URI carries, decoding base64 or percent-escaped payloads.
+/// Data-backed SVGs and web fonts may use either encoding, so decode from the
+/// encoding label rather than assuming every data URI is base64. Returns
+/// `None` for sources that are not `data:` URIs or are malformed.
+pub fn data_uri_bytes(src: &str) -> Option<Arc<[u8]>> {
+    let rest = src.strip_prefix("data:")?;
+    let comma_idx = rest.find(',')?;
+    let (meta, data) = (&rest[..comma_idx], &rest[comma_idx + 1..]);
+    let bytes = if meta.contains("base64") {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.decode(data).ok()?
+    } else {
+        percent_decode(data)
+    };
+    Some(Arc::from(bytes))
 }
 
 fn resolve_resource_url(src: &str, base_url: Option<&str>) -> Option<String> {
@@ -8604,6 +8622,24 @@ fn static_raster_cacheable(bytes: &[u8]) -> bool {
 
 /// Decode raster image bytes (GIF/JPEG/PNG/WebP) to a premultiplied-alpha pixmap
 /// resized to `w`x`h`.
+/// Decode image bytes to straight-alpha RGBA8 rows at the image's intrinsic
+/// size.
+///
+/// Unlike [`raster_to_pixmap`], this neither resizes nor premultiplies the
+/// alpha: the JS canvas backing store holds straight alpha at intrinsic size
+/// and `drawImage` does its own scaling. Returns `(width, height, rows)` or
+/// `None` for formats the raster decoder does not recognize (e.g. SVG, which
+/// is rendered through the vector path elsewhere).
+pub fn decode_image_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height, rgba.into_raw()))
+}
+
 fn raster_to_pixmap(bytes: &[u8], w: u32, h: u32) -> Option<Pixmap> {
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let resized = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);

@@ -9594,6 +9594,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_canvas_paint_damage());
         ops.push(op_image_metadata());
         ops.push(op_load_image_metadata());
+        ops.push(op_image_rgba());
         ops.push(op_layout_geometry());
         ops.push(op_layout_box_metrics());
         ops.push(op_layout_hit_test());
@@ -10271,6 +10272,67 @@ fn op_image_metadata(state: &OpState, nid: u32, cached_only: bool, frame_id: u32
         return cached_image_metadata_for_node(&gs, node_id);
     }
     cached_image_metadata_for_node(&gs, node_id)
+}
+
+/// Decoded RGBA pixels of one loaded `<img>` element, cache-only: the source
+/// bytes must already be retained by the resource cache (or the source is a
+/// `data:` URI, decoded inline). Returns `{ok, width, height, rgba}` with
+/// base64 straight-alpha rows at intrinsic size, or `{ok: false}` when
+/// nothing is decodable. The JS canvas `drawImage` blits these rows into the
+/// backing store; paint loads keep their own path and never call this op.
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_image_rgba(state: &OpState, nid: u32, frame_id: u32) -> String {
+    // Decoded rows travel to JS as base64; keep the spike bounded like the
+    // canvas registration op's surface budget.
+    const MAX_IMAGE_RGBA_BYTES: usize = 256 * 1024 * 1024;
+    let not_ok = || serde_json::json!({ "ok": false }).to_string();
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    let node_id = NodeId::new(nid);
+    let is_image = gs.dom.as_ref().is_some_and(|dom| {
+        dom.get_node(node_id).is_some_and(|node| {
+            node.as_element()
+                .is_some_and(|element| element.local.as_ref() == "img")
+        })
+    });
+    if !is_image {
+        return not_ok();
+    }
+    let Some((current_src, _density, known, _dimensions)) =
+        profiled_cached_image_metadata(&gs, node_id)
+    else {
+        return not_ok();
+    };
+    if !known || current_src.is_empty() {
+        return not_ok();
+    }
+    let bytes: Arc<[u8]> = if current_src.starts_with("data:") {
+        match obscura_render::data_uri_bytes(&current_src) {
+            Some(bytes) => bytes,
+            None => return not_ok(),
+        }
+    } else {
+        let Some(dom) = gs.dom.as_ref() else {
+            return not_ok();
+        };
+        let profile = image_request_profile(dom, node_id);
+        match gs.render_resources.cached_image_bytes(&current_src, profile) {
+            Some(bytes) => bytes,
+            None => return not_ok(),
+        }
+    };
+    match obscura_render::decode_image_rgba(&bytes) {
+        Some((width, height, rgba)) if rgba.len() <= MAX_IMAGE_RGBA_BYTES => serde_json::json!({
+            "ok": true,
+            "width": width,
+            "height": height,
+            "rgba": BASE64.encode(&rgba),
+        })
+        .to_string(),
+        _ => not_ok(),
+    }
 }
 
 /// Compatibility path for standalone render runtimes which deliberately
