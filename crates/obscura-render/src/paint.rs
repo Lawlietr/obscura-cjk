@@ -561,18 +561,6 @@ impl RenderResourceCache {
         )
     }
 
-    /// Retained bytes for an HTML image request under the same resource
-    /// identity paint uses (URL plus credential profile). Cache-only: this
-    /// never opens a transport. The JS canvas `drawImage` path uses it to blit
-    /// a decoded `<img>` without re-fetching; a miss means the image is not
-    /// available yet and the caller draws nothing.
-    pub fn cached_image_bytes(&self, url: &str, profile: ImageRequestProfile) -> Option<Arc<[u8]>> {
-        match self.entries.get(&image_resource_key(url, profile)) {
-            Some(CachedResource::Bytes { bytes, .. }) => Some(bytes.clone()),
-            _ => None,
-        }
-    }
-
     pub fn has_live_image_outcome(&self, url: &str, profile: ImageRequestProfile) -> bool {
         let key = image_resource_key(url, profile);
         if matches!(self.entries.get(&key), Some(CachedResource::Missing(_)))
@@ -800,6 +788,20 @@ impl RenderResourceCache {
                 true,
                 dimensions.map(|(_, width, height)| (width / density, height / density)),
             )),
+        }
+    }
+
+    /// Return retained bytes only, preserving the image request's CORS identity.
+    pub fn cached_image_bytes(&self, src: &str, profile: ImageRequestProfile) -> Option<Arc<[u8]>> {
+        if src.starts_with("data:") {
+            let mut scratch = Self::with_loader_and_limits(|_url: &str| None, 0, 0);
+            return fetch_bytes(src, None, &mut scratch);
+        }
+        let key = image_resource_key(src, profile);
+        if self.stopped.contains(&key) { return None; }
+        match self.entries.get(&key) {
+            Some(CachedResource::Bytes { bytes, .. }) => Some(Arc::clone(bytes)),
+            _ => None,
         }
     }
 
@@ -1146,6 +1148,7 @@ pub struct CanvasSurface<'a> {
     width: u32,
     height: u32,
     rgba: &'a [u8],
+    premultiplied: bool,
 }
 
 impl<'a> CanvasSurface<'a> {
@@ -1157,7 +1160,16 @@ impl<'a> CanvasSurface<'a> {
             width,
             height,
             rgba,
+            premultiplied: false,
         })
+    }
+
+    /// WebGL may supply premultiplied channels greater than alpha; keep them
+    /// intact until composition instead of clipping through straight-alpha RGBA.
+    pub fn from_premultiplied_rgba8(width: u32, height: u32, rgba: &'a [u8]) -> Option<Self> {
+        let mut surface = Self::from_rgba8(width, height, rgba)?;
+        surface.premultiplied = true;
+        Some(surface)
     }
 }
 
@@ -1902,7 +1914,7 @@ impl PreparedRender {
         y: f32,
     ) -> Option<obscura_dom::tree::NodeId> {
         let candidates = self.hit_candidates(tree, scroll, x, y)?;
-        topmost_hit(tree, &candidates).map(|index| candidates[index].id)
+        topmost_hit(&candidates).map(|index| candidates[index].id)
     }
 
     /// Every element under a viewport point, front to back, for
@@ -1922,7 +1934,7 @@ impl PreparedRender {
             return Vec::new();
         };
         let mut stack = Vec::with_capacity(candidates.len());
-        while let Some(index) = topmost_hit(tree, &candidates) {
+        while let Some(index) = topmost_hit(&candidates) {
             // `remove`, not `swap_remove`: candidates stay in document order,
             // which is the order `hit_test` visits them in.
             stack.push(candidates.remove(index).id);
@@ -1986,12 +1998,14 @@ impl PreparedRender {
             {
                 continue;
             }
+            let ancestors = hit_ancestors(tree, id);
             candidates.push(HitCandidate {
-                path: hit_stacking_path(tree, &self.layout, id),
+                path: stacking_path(tree, &self.layout, id, &ancestors),
                 positioned: style.position.is_some() || style.position_fixed || style.position_sticky,
-                depth: tree.ancestors(id).len(),
+                depth: ancestors.len(),
                 order,
                 id,
+                ancestors,
             });
         }
         Some(candidates)
@@ -2062,6 +2076,18 @@ impl PreparedRender {
         id: obscura_dom::tree::NodeId,
     ) -> Option<HashMap<&'static str, String>> {
         Some(non_geometric_computed_style(self.layout.styles.get(&id)?))
+    }
+
+    /// The `display` and `visibility` entries of `computed_non_geometric_style`
+    /// without building the other ten. Callers that walk a whole subtree for
+    /// these two values (`innerText`) would otherwise format and hash a full
+    /// snapshot per element.
+    pub fn computed_display_and_visibility(
+        &self,
+        id: obscura_dom::tree::NodeId,
+    ) -> Option<(&'static str, &'static str)> {
+        let style = self.layout.styles.get(&id)?;
+        Some((computed_display(style), computed_visibility(style)))
     }
 
     /// CSSOM insets use containing-block distances, before transforms and
@@ -2613,6 +2639,29 @@ impl PreparedRender {
         Some(rect)
     }
 
+    /// Map a viewport point into a replaced element's untransformed content
+    /// box. Its border and padding do not belong to the embedded document.
+    pub fn viewport_to_content_point(
+        &self,
+        id: obscura_dom::tree::NodeId,
+        scroll: &ResolvedScrollState,
+        x: f32,
+        y: f32,
+    ) -> Option<(f32, f32)> {
+        let rect = self.layout.rects.get(&id)?;
+        let style = self.layout.styles.get(&id)?;
+        let movement = scroll.movement_for(id);
+        let inverse = self.layout.transforms.get(&id).copied().unwrap_or_default().inverse()?;
+        let (x, y) = inverse.map_point(x - movement.0, y - movement.1);
+        let x = x - rect.x - style.border.left - style.padding.left;
+        let y = y - rect.y - style.border.top - style.padding.top;
+        let width = rect.width - style.border.left - style.padding.left
+            - style.border.right - style.padding.right;
+        let height = rect.height - style.border.top - style.padding.top
+            - style.border.bottom - style.padding.bottom;
+        (x >= 0.0 && x < width && y >= 0.0 && y < height).then_some((x, y))
+    }
+
     /// Every CSS border-box fragment in the current root viewport. Ordinary
     /// inlines can have one fragment per line; all other boxes expose their
     /// single border box. Keeping this separate from the bounding union is
@@ -2821,15 +2870,7 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
             .z_index
             .map_or_else(|| "auto".to_string(), |v| v.to_string()),
     );
-    out.insert(
-        "visibility",
-        if style.visibility_hidden.unwrap_or(style.computed_visibility_hidden) {
-            "hidden"
-        } else {
-            "visible"
-        }
-        .to_string(),
-    );
+    out.insert("visibility", computed_visibility(style).to_string());
     out.insert(
         "pointer-events",
         if style.pointer_events_none.unwrap_or(false) {
@@ -2867,7 +2908,15 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
     out
 }
 
-fn computed_display(style: &crate::LayoutStyle) -> &'static str {
+pub(crate) fn computed_visibility(style: &crate::LayoutStyle) -> &'static str {
+    if style.visibility_hidden.unwrap_or(style.computed_visibility_hidden) {
+        "hidden"
+    } else {
+        "visible"
+    }
+}
+
+pub(crate) fn computed_display(style: &crate::LayoutStyle) -> &'static str {
     let active_webkit_clamp = style.webkit_box_display.is_some()
         && style.webkit_box_orient_vertical
         && style.webkit_line_clamp.is_some();
@@ -4162,29 +4211,33 @@ struct HitCandidate {
     depth: usize,
     order: usize,
     id: obscura_dom::tree::NodeId,
+    /// Shadow-aware ancestor chain, kept so the ancestor rule in
+    /// `ranks_above` never walks `tree.ancestors` (which would treat a shadow
+    /// root as a painted ancestor).
+    ancestors: Vec<obscura_dom::tree::NodeId>,
 }
 
 /// The index of the topmost candidate: one pass in document order, where a
 /// later candidate replaces the current best when it ranks above it.
-fn topmost_hit(tree: &DomTree, candidates: &[HitCandidate]) -> Option<usize> {
+fn topmost_hit(candidates: &[HitCandidate]) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (index, candidate) in candidates.iter().enumerate() {
-        if best.is_none_or(|best| ranks_above(tree, candidate, &candidates[best])) {
+        if best.is_none_or(|best| ranks_above(candidate, &candidates[best])) {
             best = Some(index);
         }
     }
     best
 }
 
-fn ranks_above(tree: &DomTree, candidate: &HitCandidate, best: &HitCandidate) -> bool {
-    let stacking = compare_hit_stacking_paths(&candidate.path, &best.path);
+fn ranks_above(candidate: &HitCandidate, best: &HitCandidate) -> bool {
+    let stacking = compare_stacking_paths(&candidate.path, &best.path);
     if stacking != std::cmp::Ordering::Equal {
         return stacking.is_gt();
     }
-    if tree.ancestors(candidate.id).contains(&best.id) {
+    if candidate.ancestors.contains(&best.id) {
         return true;
     }
-    if tree.ancestors(best.id).contains(&candidate.id) {
+    if best.ancestors.contains(&candidate.id) {
         return false;
     }
     candidate
@@ -4195,25 +4248,40 @@ fn ranks_above(tree: &DomTree, candidate: &HitCandidate, best: &HitCandidate) ->
         .is_gt()
 }
 
-fn hit_stacking_path(
+/// Ancestors for hit-test ranking: the flat-tree ancestor chain with shadow
+/// roots replaced by their hosts, so ranking never treats a shadow root as a
+/// painted box (nested shadow trees included).
+fn hit_ancestors(tree: &DomTree, id: obscura_dom::tree::NodeId) -> Vec<obscura_dom::tree::NodeId> {
+    let mut ancestors = tree.ancestors(id);
+    // A shadow root does not paint a box. Its host is the next painted
+    // ancestor, including when shadow trees are nested.
+    for _ in 0..tree.len() {
+        let Some(host) = ancestors.last().and_then(|root| tree.shadow_root_info(*root))
+            .map(|root| root.host) else { break; };
+        ancestors.pop();
+        ancestors.push(host);
+        ancestors.extend(tree.ancestors(host));
+    }
+    ancestors
+}
+
+fn stacking_path(
     tree: &DomTree,
     laid: &crate::DomLayout,
     id: obscura_dom::tree::NodeId,
+    ancestors: &[obscura_dom::tree::NodeId],
 ) -> Vec<i32> {
     // Stacking contexts are inherited through the DOM ancestor chain.
     // The rendered-parent helper deliberately skips some framework
     // wrapper boxes; using it here can detach a control from a fixed
     // ancestor's context and make the ancestor win its own hit test.
-    let mut ancestors = tree.ancestors(id);
-    ancestors.insert(0, id);
-    ancestors.reverse();
     ancestors
-        .into_iter()
+        .iter().rev().copied().chain(std::iter::once(id))
         .filter_map(|node| stacking_z_index(tree, laid, node))
         .collect()
 }
 
-fn compare_hit_stacking_paths(a: &[i32], b: &[i32]) -> std::cmp::Ordering {
+fn compare_stacking_paths(a: &[i32], b: &[i32]) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let common = a.len().min(b.len());
     for index in 0..common {
@@ -7536,6 +7604,20 @@ fn selected_option_label(tree: &DomTree, select: obscura_dom::tree::NodeId) -> O
     first
 }
 
+/// Convert a premultiplied [`tiny_skia::Pixmap`] into straight 8-bit RGBA
+/// pixels. Opaque frames already hold straight RGBA, so skip per-pixel
+/// demultiplication while preserving exact demultiplication for transparent
+/// captures.
+pub fn pixmap_into_rgba(pixmap: tiny_skia::Pixmap) -> (u32, u32, Vec<u8>) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let pixels = if pixmap.pixels().iter().all(|pixel| pixel.is_opaque()) {
+        pixmap.take()
+    } else {
+        pixmap.take_demultiplied()
+    };
+    (width, height, pixels)
+}
+
 /// Render `tree` at `viewport` to PNG bytes (RGBA 8-bit). Returns None if the
 /// viewport is zero-sized. Convenience over `paint_dom` + `encode_png`.
 pub fn screenshot_png(
@@ -8108,6 +8190,23 @@ fn collect_web_fonts(
         }).unwrap_or(false) {
             continue;
         }
+        let mut text_nodes = 0;
+        let has_font_face = tree.descendants(nid).into_iter().any(|child| {
+            tree.with_node(child, |node| {
+                if let obscura_dom::tree::NodeData::Text { contents } = &node.data {
+                    text_nodes += 1;
+                    contents.as_bytes().split(|byte| *byte == b'@').skip(1)
+                        .any(|tail| tail.get(..b"font-face".len())
+                            .is_some_and(|part| part.eq_ignore_ascii_case(b"font-face")))
+                } else {
+                    false
+                }
+            }).unwrap_or(false)
+        });
+        // Adjacent text nodes may split the at-rule token.
+        if !has_font_face && text_nodes <= 1 {
+            continue;
+        }
         let css = tree.text_content(nid);
         for face in font_face_blocks(&css) {
             if !font_face_covers_ascii(face) {
@@ -8622,24 +8721,6 @@ fn static_raster_cacheable(bytes: &[u8]) -> bool {
 
 /// Decode raster image bytes (GIF/JPEG/PNG/WebP) to a premultiplied-alpha pixmap
 /// resized to `w`x`h`.
-/// Decode image bytes to straight-alpha RGBA8 rows at the image's intrinsic
-/// size.
-///
-/// Unlike [`raster_to_pixmap`], this neither resizes nor premultiplies the
-/// alpha: the JS canvas backing store holds straight alpha at intrinsic size
-/// and `drawImage` does its own scaling. Returns `(width, height, rows)` or
-/// `None` for formats the raster decoder does not recognize (e.g. SVG, which
-/// is rendered through the vector path elsewhere).
-pub fn decode_image_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let rgba = img.to_rgba8();
-    let (width, height) = (rgba.width(), rgba.height());
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some((width, height, rgba.into_raw()))
-}
-
 fn raster_to_pixmap(bytes: &[u8], w: u32, h: u32) -> Option<Pixmap> {
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let resized = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
@@ -9566,6 +9647,24 @@ fn premultiplied(color: [u8; 4]) -> tiny_skia::PremultipliedColorU8 {
         tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, 0)
             .expect("transparent premultiplied color")
     })
+}
+
+/// Decode bounded raster texture pixels without premultiplication or external resources.
+pub fn image_rgba8(bytes: &[u8], max_bytes: usize) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height) = image_dimensions(bytes)?;
+    let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || len > max_bytes {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some((max_bytes as u64).saturating_mul(4));
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?.to_rgba8();
+    if decoded.dimensions() != (width, height) { return None; }
+    Some((width, height, decoded.into_raw()))
 }
 
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -10643,19 +10742,23 @@ fn paint_canvas_surface(
         return false;
     }
 
-    // Canvas ImageData is straight-alpha RGBA; tiny-skia consumes
-    // premultiplied RGBA. Convert once per actual canvas paint while borrowing
-    // the live V8 backing directly—there is no JS-to-Rust surface copy on each
-    // Canvas2D operation.
-    let mut premultiplied = surface.rgba.to_vec();
-    for pixel in premultiplied.chunks_exact_mut(4) {
-        let alpha = pixel[3] as u32;
-        pixel[0] = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
-        pixel[1] = ((pixel[1] as u32 * alpha + 127) / 255) as u8;
-        pixel[2] = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
-    }
+    // Straight-alpha ImageData needs conversion; native premultiplied canvases
+    // can be borrowed directly without losing channels greater than alpha.
+    let mut converted;
+    let pixels = if surface.premultiplied {
+        surface.rgba
+    } else {
+        converted = surface.rgba.to_vec();
+        for pixel in converted.chunks_exact_mut(4) {
+            let alpha = pixel[3] as u32;
+            pixel[0] = ((pixel[0] as u32 * alpha + 127) / 255) as u8;
+            pixel[1] = ((pixel[1] as u32 * alpha + 127) / 255) as u8;
+            pixel[2] = ((pixel[2] as u32 * alpha + 127) / 255) as u8;
+        }
+        converted.as_slice()
+    };
     let Some(content) =
-        tiny_skia::PixmapRef::from_bytes(&premultiplied, surface.width, surface.height)
+        tiny_skia::PixmapRef::from_bytes(pixels, surface.width, surface.height)
     else {
         return false;
     };
@@ -12692,6 +12795,29 @@ mod tests {
         assert_eq!(&stack[..3], &[close, overlay, dialog]);
 
         assert!(prepared.hit_test_stack(&tree, &scroll, -1.0, 10.0).is_empty());
+    }
+
+    #[test]
+    fn premultiplied_canvas_preserves_bright_translucent_channels() {
+        for (premultiplied, rgba, expected) in [
+            (true, [255, 0, 0, 128], [255, 0, 127, 255]),
+            (false, [255, 0, 0, 128], [128, 0, 127, 255]),
+            (true, [64, 0, 0, 128], [64, 0, 127, 255]),
+            (true, [255, 0, 0, 0], [255, 0, 255, 255]),
+        ] {
+            let surface = if premultiplied {
+                CanvasSurface::from_premultiplied_rgba8(1, 1, &rgba)
+            } else {
+                CanvasSurface::from_rgba8(1, 1, &rgba)
+            }.unwrap();
+            let mut output = Pixmap::new(1, 1).unwrap();
+            output.fill(Color::from_rgba8(0, 0, 255, 255));
+            let rect = crate::Rect { x: 0., y: 0., width: 1., height: 1. };
+            assert!(paint_canvas_surface(surface, &rect, &rect, crate::ObjectFit::Fill,
+                crate::ObjectPosition::default(), &mut output,
+                crate::ResolvedBorderRadii::default(), None));
+            assert_eq!(output.data(), expected, "premultiplied={premultiplied}, rgba={rgba:?}");
+        }
     }
 
     #[test]
@@ -14879,6 +15005,24 @@ mod tests {
         assert_eq!(metadata.0, PLACEHOLDER);
         assert_eq!(metadata.2, Some((1.0, 1.0)));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn texture_image_decode_is_bounded_straight_rgba_and_cache_only() {
+        let bytes = raster_cache_fixture();
+        assert!(image_rgba8(&bytes, 23).is_none());
+        let (width, height, pixels) = image_rgba8(&bytes, 24).unwrap();
+        assert_eq!((width, height), (2, 3));
+        assert!(pixels.chunks_exact(4).all(|p| p == [20, 40, 60, 127]));
+        assert!(image_rgba8(b"<svg xmlns='http://www.w3.org/2000/svg'/>", 1024).is_none());
+        let mut cache = RenderResourceCache::with_loader_and_limits(
+            |_url: &str| panic!("texture extraction must not fetch"), 4, 4096,
+        );
+        let url = "https://example.test/image.png";
+        assert!(cache.cached_image_bytes(url, ImageRequestProfile::NoCorsInclude).is_none());
+        cache.seed_image_shared(url.into(), ImageRequestProfile::CorsSameOrigin, bytes.clone());
+        assert!(cache.cached_image_bytes(url, ImageRequestProfile::NoCorsInclude).is_none());
+        assert!(Arc::ptr_eq(&bytes, &cache.cached_image_bytes(url, ImageRequestProfile::CorsSameOrigin).unwrap()));
     }
 
     fn raster_cache_fixture() -> Arc<[u8]> {

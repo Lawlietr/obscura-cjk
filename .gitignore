@@ -4,3 +4,9 @@ target/
 
 # Local Docker Compose override (contains secrets)
 docker-compose.yaml
+
+.env
+.env.*
+!.env.example
+*.pem
+*.key

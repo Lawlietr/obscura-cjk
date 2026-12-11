@@ -99,14 +99,15 @@ mod paint;
 pub use tiny_skia::Pixmap;
 #[cfg(feature = "paint")]
 pub use paint::{
-    data_uri_bytes, decode_image_rgba, image_intrinsic_dimensions, paint_dom, paint_dom_scrolled,
+    data_uri_bytes, image_intrinsic_dimensions, image_rgba8, paint_dom, paint_dom_scrolled,
     paint_dom_scrolled_at_animation_time,
     paint_dom_scrolled_at_animation_time_with_surface_color_and_resources,
     paint_dom_scrolled_at_animation_time_with_surface_color, paint_prepared,
     paint_prepared_region_with_scroll, paint_prepared_region_with_scroll_and_surface_color,
     paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces,
     paint_prepared_with_scroll, paint_prepared_with_scroll_and_surface_color,
-    paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces, prepare_dom,
+    paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces, pixmap_into_rgba,
+    prepare_dom,
     prepare_dom_at_animation_time,
     prepare_dom_with_dynamic_fonts, prepare_dom_with_dynamic_fonts_at_animation_time,
     prepare_dom_with_dynamic_fonts_and_stylesheet_cache,

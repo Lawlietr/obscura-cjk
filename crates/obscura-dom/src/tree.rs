@@ -269,6 +269,7 @@ impl FormOwnershipKey {
 
 pub struct DomTree {
     inner: RefCell<DomTreeInner>,
+    mutation_generation: Cell<u64>,
     form_id_cache: RefCell<HashMap<NodeId, HashMap<String, NodeId>>>,
     form_controls_cache: RefCell<HashMap<NodeId, Vec<NodeId>>>,
     form_cache_generation: Arc<AtomicU64>,
@@ -341,6 +342,10 @@ pub(crate) struct DomTreeInner {
     node_generations: Option<Box<NodeAllocationGenerations>>,
     pub(crate) document: NodeId,
     pub(crate) id_index: HashMap<String, NodeId>,
+    /// Every element local name this arena has ever allocated. It only grows,
+    /// so a name missing here cannot be in the tree: selector queries use it
+    /// to skip scanning for a tag the document never contained.
+    element_names: HashSet<LocalName>,
     form_controls: HashMap<NodeId, FormControlState>,
     // Only parser-associated controls outside their form subtree need records.
     parser_form_owners: HashMap<NodeId, NodeId>,
@@ -384,6 +389,7 @@ impl DomTree {
         };
         DomTree {
             parser_depth_cache: Cell::new(None),
+            mutation_generation: Cell::new(0),
             form_id_cache: RefCell::new(HashMap::new()),
             form_controls_cache: RefCell::new(HashMap::new()),
             form_cache_generation: Arc::new(AtomicU64::new(0)),
@@ -394,6 +400,7 @@ impl DomTree {
                 node_generations: None,
                 document: NodeId(0),
                 id_index: HashMap::new(),
+                element_names: HashSet::new(),
                 form_controls: HashMap::new(),
                 parser_form_owners: HashMap::new(),
                 external_stylesheets: HashMap::new(),
@@ -413,13 +420,24 @@ impl DomTree {
         self.inner.borrow().document
     }
 
+    /// Includes native edits that do not pass through JavaScript DOM ops.
+    pub fn mutation_generation(&self) -> u64 {
+        self.mutation_generation.get()
+    }
+
+    fn borrow_inner_mut(&self) -> std::cell::RefMut<'_, DomTreeInner> {
+        let inner = self.inner.borrow_mut();
+        self.mutation_generation.set(self.mutation_generation.get().wrapping_add(1));
+        inner
+    }
+
     pub fn replace_external_stylesheet(
         &self,
         owner: NodeId,
         source: String,
         origin_clean: bool,
     ) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if inner
             .nodes
             .get(owner.index())
@@ -446,7 +464,7 @@ impl DomTree {
         source: String,
         origin_clean: bool,
     ) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if inner
             .nodes
             .get(owner.index())
@@ -470,7 +488,7 @@ impl DomTree {
     }
 
     pub fn remove_external_stylesheet(&self, owner: NodeId) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         let removed = inner.external_stylesheets.remove(&owner).is_some();
         if removed {
             inner.external_stylesheet_generation = inner.external_stylesheet_generation.wrapping_add(1);
@@ -491,7 +509,7 @@ impl DomTree {
         &self, owner: NodeId, index: usize, delete_count: usize,
         rules: Vec<String>, reset: bool,
     ) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         let Some(element) = inner.nodes.get(owner.index()).and_then(Option::as_ref)
             .and_then(Node::as_element) else { return false };
         if element.local.as_ref() != "style" { return false; }
@@ -511,7 +529,7 @@ impl DomTree {
     }
 
     pub fn clear_cssom_stylesheet(&self, owner: NodeId) -> bool {
-        Self::clear_cssom_stylesheet_inner(&mut self.inner.borrow_mut(), owner)
+        Self::clear_cssom_stylesheet_inner(&mut self.borrow_inner_mut(), owner)
     }
 
     fn clear_cssom_stylesheet_inner(inner: &mut DomTreeInner, owner: NodeId) -> bool {
@@ -578,7 +596,7 @@ impl DomTree {
     }
 
     pub fn set_hovered(&self, node: Option<NodeId>) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if inner.hovered == node {
             return false;
         }
@@ -601,9 +619,12 @@ impl DomTree {
     }
 
     /// Record the focused area so `:focus`/`:focus-within` can resolve. Returns
-    /// whether the state actually changed.
+    /// whether the state actually changed. A disconnected node is filtered out
+    /// so focus never lands on a removed element.
     pub fn set_focused(&self, node: Option<NodeId>) -> bool {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
+        let node = node.filter(|id| inner.nodes.get(id.index())
+            .and_then(Option::as_ref).is_some_and(|node| node.connected));
         if inner.focused == node {
             return false;
         }
@@ -612,7 +633,15 @@ impl DomTree {
     }
 
     pub fn is_focused(&self, node: NodeId) -> bool {
-        self.inner.borrow().focused == Some(node)
+        let inner = self.inner.borrow();
+        inner.focused == Some(node) && inner.nodes.get(node.index())
+            .and_then(Option::as_ref).is_some_and(|node| node.connected)
+    }
+
+    pub fn focused_node(&self) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        inner.focused.filter(|id| inner.nodes.get(id.index())
+            .and_then(Option::as_ref).is_some_and(|node| node.connected))
     }
 
     /// Whether the focused area is `node` or a flat-tree descendant of it. The
@@ -661,7 +690,7 @@ impl DomTree {
     }
 
     pub fn update_form_control_state(&self, node: NodeId, update: impl FnOnce(&mut FormControlState)) {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if inner.nodes.get(node.index()).is_some_and(|entry| entry.as_ref().is_some_and(Node::is_element)) {
             update(inner.form_controls.entry(node).or_default());
         }
@@ -669,7 +698,7 @@ impl DomTree {
 
     /// Record whether the document was parsed in (full) quirks mode.
     pub fn set_quirks(&self, quirks: bool) {
-        self.inner.borrow_mut().quirks = quirks;
+        self.borrow_inner_mut().quirks = quirks;
     }
 
     /// Whether the document is in (full) quirks mode, in which CSS class and id
@@ -696,7 +725,7 @@ impl DomTree {
     }
 
     pub fn mark_document_incomplete(&self, incomplete: bool) {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if incomplete {
             inner.node_generations.get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()))
                 .incomplete_document = true;
@@ -706,13 +735,13 @@ impl DomTree {
     }
 
     pub(crate) fn mark_parser_script_started(&self, node: NodeId) {
-        self.inner.borrow_mut().node_generations
+        self.borrow_inner_mut().node_generations
             .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()))
             .parser_started_scripts.insert(node);
     }
 
     pub(crate) fn set_allow_declarative_shadow_roots(&self, allow: bool) {
-        self.inner.borrow_mut().allow_declarative_shadow_roots = allow;
+        self.borrow_inner_mut().allow_declarative_shadow_roots = allow;
     }
 
     pub(crate) fn allows_declarative_shadow_roots(&self) -> bool {
@@ -766,7 +795,7 @@ impl DomTree {
         root: NodeId,
         mode: ShadowRootMode,
     ) -> Result<(), AttachShadowError> {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         let host_is_element = inner
             .nodes
             .get(host.index())
@@ -945,6 +974,13 @@ impl DomTree {
     /// Whether `ancestor` is an inclusive ancestor of `node` through ordinary
     /// parent links only (a shadow root ends the walk), as MutationObserver
     /// subtree matching requires. Bounded like the other ancestor walks.
+    /// Whether `node` is in `descendants(ancestor)`, answered by walking up
+    /// from `node` instead of collecting the subtree.
+    pub fn is_descendant(&self, ancestor: NodeId, node: NodeId) -> bool {
+        let exists = self.inner.borrow().nodes.get(ancestor.index()).is_some_and(Option::is_some);
+        exists && node != ancestor && self.is_inclusive_ancestor(ancestor, node)
+    }
+
     pub fn is_inclusive_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
         let inner = self.inner.borrow();
         let mut current = Some(node);
@@ -1008,8 +1044,14 @@ impl DomTree {
         true
     }
 
+    /// Whether an element with this local name was ever allocated in this
+    /// tree. `false` is exact; `true` may refer to a detached or freed node.
+    pub fn may_contain_element_named(&self, local: &LocalName) -> bool {
+        self.inner.borrow().element_names.contains(local)
+    }
+
     pub fn new_node(&self, data: NodeData) -> NodeId {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         let id = if let Some(slot) = inner.free_list.pop() {
             let generations = inner.node_generations
                 .get_or_insert_with(|| Box::new(NodeAllocationGenerations::default()));
@@ -1023,7 +1065,10 @@ impl DomTree {
             NodeId(idx)
         };
 
-        if let NodeData::Element { ref attrs, .. } = data {
+        if let NodeData::Element { ref name, ref attrs, .. } = data {
+            if !inner.element_names.contains(&name.local) {
+                inner.element_names.insert(name.local.clone());
+            }
             if let Some(id_attr) = attrs.iter().find(|a| a.name.local.as_ref() == "id") {
                 // Keep the FIRST element created with a given id. Parse order is
                 // document order, so getElementById / querySelector('#id') return
@@ -1083,7 +1128,7 @@ impl DomTree {
             || !self.form_cache_observers.borrow().is_empty()
             || !self.form_id_cache.borrow().is_empty()
             || !self.form_controls_cache.borrow().is_empty();
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if inner.nodes.get(id.index()).and_then(Option::as_ref)
             .is_some_and(|node| matches!(node.data, NodeData::Text { .. })) {
             Self::invalidate_cssom_source(&mut inner, id);
@@ -1165,7 +1210,7 @@ impl DomTree {
         };
         self.detach_for_reparent(child_id, child_connected && !parent_connected);
 
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         Self::invalidate_cssom_source(&mut inner, parent_id);
 
         let old_last = inner.nodes.get(parent_id.index())
@@ -1255,7 +1300,7 @@ impl DomTree {
                 .and_then(|n| n.prev_sibling)
         };
 
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
 
         if let Some(Some(node)) = inner.nodes.get_mut(new_sibling_id.index()) {
             node.parent = Some(parent_id);
@@ -1287,7 +1332,7 @@ impl DomTree {
     fn detach_for_reparent(&self, node_id: NodeId, disconnect: bool) {
         self.parser_depth_cache.set(None);
         self.invalidate_form_caches();
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
 
         // The document and registered ShadowRoots have no ordinary parent and
         // cannot be detached through light-tree mutation APIs.
@@ -1314,6 +1359,10 @@ impl DomTree {
             .and_then(|entry| entry.as_ref())
             .is_some_and(|node| node.connected)
         {
+            if inner.focused.is_some_and(|focused|
+                Self::ordinary_ancestor(&inner.nodes, node_id, focused)) {
+                inner.focused = None;
+            }
             Self::set_subtree_connected(&mut inner, node_id, false);
         }
 
@@ -1372,7 +1421,7 @@ impl DomTree {
 
         self.detach(node_id);
 
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         for id_str in &ids_to_remove {
             inner.id_index.remove(id_str);
         }
@@ -1384,7 +1433,7 @@ impl DomTree {
             return;
         }
         self.detach(node_id);
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
 
         let mut ids_to_remove = Vec::new();
         for &id in &nodes_to_remove {
@@ -1696,7 +1745,7 @@ impl DomTree {
     pub fn set_parser_form_owner(&self, control: NodeId, form: NodeId, parent: NodeId) {
         if self.is_inclusive_ancestor(form, parent) { return; }
         self.invalidate_form_caches();
-        self.inner.borrow_mut().parser_form_owners.insert(control, form);
+        self.borrow_inner_mut().parser_form_owners.insert(control, form);
     }
 
     /// Resolve explicit, parser and ancestor ownership within one ordinary tree.
@@ -1869,34 +1918,20 @@ impl DomTree {
 
     pub fn descendants(&self, node_id: NodeId) -> Vec<NodeId> {
         let inner = self.inner.borrow();
+        let node = |id: NodeId| inner.nodes.get(id.index()).and_then(|n| n.as_ref());
         let mut result = Vec::new();
-        let mut stack = Vec::new();
-
-        let mut first = inner.nodes.get(node_id.index())
-            .and_then(|n| n.as_ref())
-            .and_then(|n| n.first_child);
-        let mut children_to_push = Vec::new();
-        while let Some(child_id) = first {
-            children_to_push.push(child_id);
-            if children_to_push.len() > inner.nodes.len() {
-                eprintln!("obscura: sibling-chain cap hit at node {} - cycle", node_id.index());
-                break;
-            }
-            first = inner.nodes.get(child_id.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.next_sibling);
-        }
-        for child_id in children_to_push.into_iter().rev() {
-            stack.push(child_id);
-        }
-
-        while let Some(current) = stack.pop() {
+        // Preorder over the first_child / next_sibling links. Only the deferred
+        // sibling of each ancestor on the current path is kept, so a leaf costs
+        // no allocation.
+        let mut siblings = Vec::new();
+        let mut next = node(node_id).and_then(|n| n.first_child);
+        while let Some(current) = next {
             result.push(current);
             // Defense in depth: a well-formed subtree has at most nodes.len()
-            // descendants. Exceeding that means the parent/child graph is cyclic
-            // (which the append_child / insert_before guards prevent); stop rather
-            // than grow the stack and result forever and wedge the engine. On a
-            // valid tree this bound is never reached, so the hot path is unchanged.
+            // descendants. Exceeding that means the parent/child or sibling
+            // graph is cyclic (which the append_child / insert_before guards
+            // prevent); stop rather than grow the result forever and wedge the
+            // engine. On a valid tree this bound is never reached.
             if result.len() > inner.nodes.len() {
                 eprintln!(
                     "obscura: descendants() cap hit at node {} ({} nodes) - tree has a cycle",
@@ -1905,24 +1940,16 @@ impl DomTree {
                 );
                 break;
             }
-
-            let mut child = inner.nodes.get(current.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.first_child);
-            let mut children_to_push = Vec::new();
-            while let Some(child_id) = child {
-                children_to_push.push(child_id);
-                if children_to_push.len() > inner.nodes.len() {
-                    eprintln!("obscura: sibling-chain cap hit at node {} - cycle", current.index());
-                    break;
+            let (child, sibling) = node(current)
+                .map(|n| (n.first_child, n.next_sibling))
+                .unwrap_or_default();
+            next = match child {
+                Some(child) => {
+                    siblings.extend(sibling);
+                    Some(child)
                 }
-                child = inner.nodes.get(child_id.index())
-                    .and_then(|n| n.as_ref())
-                    .and_then(|n| n.next_sibling);
-            }
-            for child_id in children_to_push.into_iter().rev() {
-                stack.push(child_id);
-            }
+                None => sibling.or_else(|| siblings.pop()),
+            };
         }
 
         result
@@ -1964,7 +1991,7 @@ impl DomTree {
             } else {
                 return None;
             };
-            self.descendants(root).into_iter().find(|candidate| {
+            self.descendants_iter(root).find(|candidate| {
                 self.is_html_slot_element(*candidate)
                     && self.with_node(*candidate, |slot| {
                         slot.get_attribute("name").unwrap_or("") == name
@@ -1992,8 +2019,7 @@ impl DomTree {
                     .unwrap_or(false)
         };
         if self
-            .descendants(root)
-            .into_iter()
+            .descendants_iter(root)
             .take_while(|candidate| *candidate != slot)
             .any(is_same_name_slot)
         {
@@ -2139,7 +2165,7 @@ impl DomTree {
         // Borrow released above: `new_node` takes its own mutable borrow.
         // Matches what the tree sink allocates for a parsed template.
         let contents = self.new_node(NodeData::Document);
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if let Some(Some(node)) = inner.nodes.get_mut(node_id.index()) {
             if let NodeData::Element { template_contents, .. } = &mut node.data {
                 *template_contents = Some(contents);
@@ -2231,7 +2257,7 @@ impl DomTree {
                     .and_then(|n| n.last_child)
             };
             if let Some(last_child_id) = last_child_id {
-                let mut inner = self.inner.borrow_mut();
+                let mut inner = self.borrow_inner_mut();
                 if let Some(Some(node)) = inner.nodes.get_mut(last_child_id.index()) {
                     if let NodeData::Text { contents } = &mut node.data {
                         contents.push_str(text);
@@ -2407,7 +2433,7 @@ impl DomTree {
             if let Some(src_contents) = src_contents {
                 let dest_contents = self.new_node(NodeData::Document);
                 {
-                    let mut inner = self.inner.borrow_mut();
+                    let mut inner = self.borrow_inner_mut();
                     if let Some(Some(node)) = inner.nodes.get_mut(new_id.index()) {
                         if let NodeData::Element { template_contents, .. } = &mut node.data {
                             *template_contents = Some(dest_contents);
@@ -2445,7 +2471,7 @@ impl DomTree {
     }
 
     pub fn update_id_index(&self, node_id: NodeId, old_id: Option<&str>, new_id: Option<&str>) {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.borrow_inner_mut();
         if let Some(old) = old_id {
             inner.id_index.remove(old);
         }
@@ -2516,6 +2542,33 @@ impl Default for DomTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_descendant_agrees_with_the_collected_subtree() {
+        let tree = crate::parse_html(
+            "<!doctype html><html><head><title>t</title></head><body><div id=a><p>one<b>two</b></p>\
+             <template><i>inert</i></template></div><section><div id=host><span>light</span></div></section></body></html>",
+        );
+        let host = tree.get_element_by_id("host").unwrap();
+        let root = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let inside = tree.new_node(NodeData::Text { contents: "shadow".into() });
+        tree.append_child(root, inside);
+        let detached = tree.new_node(NodeData::Text { contents: "detached".into() });
+        let removed = tree.new_node(NodeData::Text { contents: "removed".into() });
+        tree.remove(removed);
+        let mut all: Vec<NodeId> = (0..tree.len() as u32 + 2).map(NodeId::new).collect();
+        all.extend([root, inside, detached, removed]);
+        for &ancestor in &all {
+            let subtree = tree.descendants(ancestor);
+            for &node in &all {
+                assert_eq!(
+                    tree.is_descendant(ancestor, node),
+                    subtree.contains(&node),
+                    "ancestor {} node {}", ancestor.index(), node.index(),
+                );
+            }
+        }
+    }
 
     #[test]
     fn reused_node_slots_have_distinct_allocation_identities() {

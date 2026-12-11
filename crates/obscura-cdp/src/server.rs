@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
 use crate::dispatch::{self, CdpContext};
+use obscura_net::StealthPlatform;
 
 // PR #36 comment 4341743194: the deferral queue in `process_with_interception`
 // must be bounded so a stalled navigation cannot OOM the process. When the cap
@@ -401,6 +402,28 @@ pub async fn start_with_serve_options_limit_and_ready_file(
     max_connections: usize,
     ready_file: Option<&Path>,
 ) -> anyhow::Result<()> {
+    start_with_serve_options_and_platform(
+        port, host, proxy, stealth, user_agent, allow_file_access, storage_dir,
+        allow_private_network, max_connections, StealthPlatform::default(), ready_file,
+    )
+    .await
+}
+
+/// Full serve entry point with an explicit stealth OS family.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_with_serve_options_and_platform(
+    port: u16,
+    host: &str,
+    proxy: Option<String>,
+    stealth: bool,
+    user_agent: Option<String>,
+    allow_file_access: bool,
+    storage_dir: Option<std::path::PathBuf>,
+    allow_private_network: bool,
+    max_connections: usize,
+    platform: StealthPlatform,
+    ready_file: Option<&Path>,
+) -> anyhow::Result<()> {
     let ip: std::net::IpAddr = host
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid --host '{}': {}", host, e))?;
@@ -468,11 +491,20 @@ pub async fn start_with_serve_options_limit_and_ready_file(
     // afterwards, so a publication error can still terminate startup cleanly.
     drop(obscura_js::runtime::ObscuraJsRuntime::new());
     cap_malloc_arenas();
+    let (ws_tx, mut ws_rx) = mpsc::channel::<std::net::TcpStream>(MAX_PENDING_WS_HANDOFFS);
+
+    // This context is a configuration and persistence template. Every connection
+    // copies it, including its resolved browser identity.
+    let mut bctx = obscura_browser::BrowserContext::with_storage_and_network(
+        "default".to_string(), proxy, stealth, user_agent, storage_dir, allow_private_network,
+    );
+    bctx.set_allow_file_access(allow_file_access);
+    bctx.stealth_platform = platform;
+    let shared_ctx = Arc::new(bctx);
+    let accept_user_agent = crate::domains::browser::user_agent(&shared_ctx).to_string();
     if let Some(path) = ready_file {
         publish_ready_file(path, bound_addr)?;
     }
-
-    let (ws_tx, mut ws_rx) = mpsc::channel::<std::net::TcpStream>(MAX_PENDING_WS_HANDOFFS);
 
     // Ctrl-C / graceful shutdown coordination.
     let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -568,6 +600,7 @@ pub async fn start_with_serve_options_limit_and_ready_file(
                                 forwarded,
                                 accept_auth_token.as_deref(),
                                 accept_allowed_origins.as_deref(),
+                                &accept_user_agent,
                                 &ws_tx,
                                 &head,
                             ) {
@@ -584,20 +617,6 @@ pub async fn start_with_serve_options_limit_and_ready_file(
             }
         })?;
 
-    // This context is a configuration and persistence template. Each WebSocket
-    // gets an isolated copy with its own cookie jar and HTTP client (#449),
-    // while the thread-per-connection layout from #430 still confines that
-    // connection's V8 isolates to one OS thread.
-    let mut bctx = obscura_browser::BrowserContext::with_storage_and_network(
-        "default".to_string(),
-        proxy,
-        stealth,
-        user_agent,
-        storage_dir,
-        allow_private_network,
-    );
-    bctx.set_allow_file_access(allow_file_access);
-    let shared_ctx = Arc::new(bctx);
     // Persistence is deliberately separate from the connection template.
     // Cookie and localStorage deltas are merged here, but new connections clone the
     // immutable startup snapshot and can never inherit another live client's
@@ -904,6 +923,9 @@ fn run_connection(
         .name("obscura-cdp-conn".into())
         .stack_size(CDP_CONN_STACK_BYTES)
         .spawn(move || {
+            // A connection is about to create page runtimes: from here on
+            // V8's shared read-only heap is worth keeping between them.
+            obscura_js::runtime::retain_read_only_heap();
             let mut slot_guard = SlotGuard(Some(slot));
             let default_context = Arc::new(
                 context_template.connection_copy("default".to_string()),
@@ -931,6 +953,7 @@ fn run_connection(
             let interrupt_routes = crate::dispatch::InterruptRoutes::default();
             let socket_routes = interrupt_routes.clone();
             let connection_thread = std::thread::current().id();
+            let io_context = default_context.clone();
             let io_thread = match std::thread::Builder::new()
                 .name("obscura-cdp-io".into())
                 .spawn(move || {
@@ -955,7 +978,8 @@ fn run_connection(
                             }
                         };
                         tokio::select! {
-                            result = handle_connection_ws(stream, msg_tx, socket_routes, connection_thread) => {
+                            result = handle_connection_ws(stream, msg_tx, socket_routes, connection_thread,
+                                crate::domains::browser::user_agent(&io_context)) => {
                                 if let Err(error) = result {
                                     error!("WebSocket connection error: {error}");
                                 }
@@ -1186,6 +1210,7 @@ fn accept_dispatch(
     forwarded: Option<(std::net::IpAddr, u16)>,
     auth_token: Option<&str>,
     allowed_origins: Option<&str>,
+    user_agent: &str,
     ws_tx: &mpsc::Sender<std::net::TcpStream>,
     head: &str,
 ) -> anyhow::Result<()> {
@@ -1208,7 +1233,7 @@ fn accept_dispatch(
         // The request head is already sitting in the kernel receive buffer;
         // switch back to blocking mode for the synchronous /json serve.
         let _ = stream.set_nonblocking(false);
-        return handle_http_json_blocking(stream, port, ep, head);
+        return handle_http_json_blocking(stream, port, ep, head, user_agent);
     }
     // Fall through: GET request that isn't a /json endpoint → treat as
     // WebSocket upgrade (Chromium DevTools clients issue GET with
@@ -1237,6 +1262,7 @@ fn handle_http_json_blocking(
     port: u16,
     endpoint: &str,
     request_head: &str,
+    user_agent: &str,
 ) -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
@@ -1246,9 +1272,9 @@ fn handle_http_json_blocking(
 
     let body = match endpoint {
         "version" => serde_json::to_string_pretty(&json!({
-            "Browser": "Chrome/145.0.0.0",
+            "Browser": crate::domains::browser::product(user_agent),
             "Protocol-Version": "1.3",
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+            "User-Agent": user_agent,
             "V8-Version": "14.5.0.0",
             "WebKit-Version": "537.36",
             "webSocketDebuggerUrl": format!("ws://{}/devtools/browser", authority),
@@ -1413,14 +1439,17 @@ async fn cdp_processor(
                     dispatch::drain_binding_calls(&mut ctx);
                     dispatch::drain_frame_events(&mut ctx);
                     forward_pending_events(&mut ctx, connection_reply_tx.as_ref());
-                    if let (Some(reply_tx), Some((session_id, url, method, body))) = (
+                    if let (Some(reply_tx), Some((session_id, url, method, body, content_type))) = (
                         connection_reply_tx.as_ref(),
                         take_live_pending_navigation(&ctx),
                     ) {
+                        let body_base64 = content_type.as_ref().map(|_| BASE64.encode(&body));
                         let navigation = json!({
                             "id": 0,
                             "method": "Page.navigate",
-                            "params": {"url": url, "__method": method, "__body": body},
+                            "params": {"url": url, "__method": method,
+                                "__body": if body_base64.is_none() { String::from_utf8_lossy(&body).into_owned() } else { String::new() },
+                                "__bodyBase64": body_base64, "__contentType": content_type},
                             "sessionId": session_id,
                         })
                         .to_string();
@@ -1544,14 +1573,17 @@ async fn cdp_processor(
             }
         }
 
-        if let (Some(reply_tx), Some((session_id, url, method, body))) = (
+        if let (Some(reply_tx), Some((session_id, url, method, body, content_type))) = (
             connection_reply_tx.as_ref(),
             take_live_pending_navigation(&ctx),
         ) {
+            let body_base64 = content_type.as_ref().map(|_| BASE64.encode(&body));
             let navigation = json!({
                 "id": 0,
                 "method": "Page.navigate",
-                "params": {"url": url, "__method": method, "__body": body},
+                "params": {"url": url, "__method": method,
+                    "__body": if body_base64.is_none() { String::from_utf8_lossy(&body).into_owned() } else { String::new() },
+                    "__bodyBase64": body_base64, "__contentType": content_type},
                 "sessionId": session_id,
             }).to_string();
             process_with_interception(
@@ -1868,23 +1900,23 @@ fn sync_live_page_background_events(ctx: &mut CdpContext) {
                 ctx, &session_id, &frame_id, &page_url,
             );
         }
-        if network_events.is_empty() {
-            continue;
+        if !network_events.is_empty() {
+            crate::domains::page::emit_runtime_network_events(
+                ctx,
+                &session_id,
+                &frame_id,
+                &page_url,
+                &page_id,
+                &network_events,
+            );
         }
-        crate::domains::page::emit_runtime_network_events(
-            ctx,
-            &session_id,
-            &frame_id,
-            &page_url,
-            &page_id,
-            &network_events,
-        );
+        crate::domains::page::emit_deferred_load_events(ctx, &page_id);
     }
 }
 
 fn take_live_pending_navigation(
     ctx: &CdpContext,
-) -> Option<(String, String, String, String)> {
+) -> Option<(String, String, String, Vec<u8>, Option<String>)> {
     // With several live pages, a pending navigation may belong to any of them,
     // not just the first live page — scan until one yields a navigation (#872).
     for page in ctx.pages.iter().filter(|page| page.has_js()) {
@@ -1896,8 +1928,8 @@ fn take_live_pending_navigation(
         else {
             continue;
         };
-        if let Some((url, method, body)) = page.take_pending_navigation() {
-            return Some((session_id, url, method, body));
+        if let Some((url, method, body, content_type)) = page.take_pending_navigation_request() {
+            return Some((session_id, url, method, body, content_type));
         }
     }
     None
@@ -2187,6 +2219,21 @@ async fn process_with_interception(
     let wait_until = crate::domains::page::parse_wait_until(&req.params);
     let nav_method = req.params.get("__method").and_then(|v| v.as_str()).unwrap_or("GET").to_string();
     let nav_body = req.params.get("__body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let nav_content_type = (!send_command_response).then(|| req.params.get("__contentType")
+        .and_then(|v| v.as_str()).map(str::to_string)).flatten();
+    let nav_body_bytes = if !send_command_response {
+        match req.params.get("__bodyBase64").and_then(|v| v.as_str()) {
+            Some(body) => match BASE64.decode(body) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tracing::warn!("invalid pending navigation body: {error}");
+                    ctx.pages.push(page);
+                    return;
+                }
+            },
+            None => nav_body.as_bytes().to_vec(),
+        }
+    } else { nav_body.as_bytes().to_vec() };
 
     let preload_scripts = ctx.preload_sources_for_page(&page_id);
 
@@ -2224,7 +2271,7 @@ async fn process_with_interception(
         let (result, cancelled) = tokio::select! {
             result = async {
                 if !send_command_response {
-                    page.navigate_from_document(&url_owned, &nav_method, &nav_body).await
+                    page.navigate_from_document_request(&url_owned, &nav_method, &nav_body_bytes, nav_content_type.as_deref()).await
                 } else if nav_method == "POST" && !nav_body.is_empty() {
                     page.navigate_with_wait_post(&url_owned, wait_until, &nav_method, &nav_body).await
                 } else {
@@ -2674,6 +2721,7 @@ fn fast_path_response(
     text: &str,
     routes: &crate::dispatch::InterruptRoutes,
     owner: std::thread::ThreadId,
+    user_agent: &str,
 ) -> Option<(String, bool)> {
     let req: CdpRequest = serde_json::from_str(text).ok()?;
 
@@ -2708,13 +2756,7 @@ fn fast_path_response(
             Some(json!({}))
         }
         "Browser.getVersion" => {
-            Some(json!({
-                "protocolVersion": "1.3",
-                "product": "Chrome/145.0.0.0",
-                "revision": "@0000000000000000000000000000000000000000",
-                "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
-                "jsVersion": "14.5.0.0",
-            }))
+            Some(crate::domains::browser::version(user_agent))
         }
         "Browser.setDownloadBehavior" | "Browser.getWindowBounds" => {
             Some(json!({}))
@@ -2735,6 +2777,7 @@ async fn handle_connection_ws(
     msg_tx: mpsc::UnboundedSender<ServerMessage>,
     interrupt_routes: crate::dispatch::InterruptRoutes,
     connection_thread: std::thread::ThreadId,
+    user_agent: &str,
 ) -> anyhow::Result<()> {
     // tokio_tungstenite wraps the stream in a 128 KiB write BufWriter by
     // default. CDP traffic is many small (~100-byte) frames, and that buffer
@@ -2785,7 +2828,7 @@ async fn handle_connection_ws(
 
         match msg {
             Message::Text(text) => {
-                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, connection_thread) {
+                if let Some((resp, close)) = fast_path_response(&text, &interrupt_routes, connection_thread, user_agent) {
                     let _ = reply_tx.send(resp);
                     if close {
                         let _ = reply_tx.send(String::new());
@@ -3352,7 +3395,7 @@ mod tests {
                 "params": {"enabled": enabled},
                 "sessionId": "page-session",
             });
-            assert!(super::fast_path_response(&request.to_string(), &Default::default(), std::thread::current().id()).is_none(),
+            assert!(super::fast_path_response(&request.to_string(), &Default::default(), std::thread::current().id(), "TestUA").is_none(),
                 "lifecycle subscriptions must not be acknowledged without updating state");
         }
     }
@@ -3397,7 +3440,7 @@ mod tests {
             let head = format!("GET {target} HTTP/1.1\r\nHost: {address}\r\n{extra}\r\n");
             client.write_all(head.as_bytes()).unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-            super::accept_dispatch(server, address.ip(), address.port(), None, None, None, &tx, &head).unwrap();
+            super::accept_dispatch(server, address.ip(), address.port(), None, None, None, "TestUA", &tx, &head).unwrap();
             if let Some(key) = endpoint {
                 assert!(rx.try_recv().is_err(), "HTTP endpoint must not be forwarded: {target}");
                 let mut response = String::new();
@@ -4230,6 +4273,33 @@ mod tests {
             let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
             assert_eq!(image.get_pixel(image.width()/2, image.height()/2).0, [0,0,255,255]);
         }).await;
+    }
+
+    #[test]
+    fn domcontentloaded_navigation_emits_load_only_after_the_page_loads() {
+        let mut ctx = crate::dispatch::CdpContext::new();
+        let page_id = ctx.create_page();
+        let session_id = Some(format!("{page_id}-session"));
+        ctx.sessions.insert(session_id.clone().unwrap(), page_id.clone());
+        let page = ctx.get_page_mut(&page_id).unwrap();
+        page.resume_js();
+        page.lifecycle = obscura_browser::LifecycleState::DomContentLoaded;
+
+        crate::domains::page::emit_navigation_events(&mut ctx, &session_id,
+            &page_id, "loader-dcl", "https://example.test/", &page_id, &[],
+            obscura_browser::WaitUntil::DomContentLoaded, false);
+        assert!(ctx.pending_events.iter().any(|event| event.method == "Page.domContentEventFired"));
+        assert!(!ctx.pending_events.iter().any(|event| event.method == "Page.loadEventFired"));
+        assert!(!ctx.pending_events.iter().any(|event| event.method == "Page.frameStoppedLoading"));
+        ctx.pending_events.clear();
+
+        ctx.get_page_mut(&page_id).unwrap().lifecycle = obscura_browser::LifecycleState::Loaded;
+        super::sync_live_page_background_events(&mut ctx);
+        assert_eq!(ctx.pending_events.iter().filter(|event| event.method == "Page.loadEventFired").count(), 1);
+        assert_eq!(ctx.pending_events.iter().filter(|event| event.method == "Page.frameStoppedLoading").count(), 1);
+        ctx.pending_events.clear();
+        super::sync_live_page_background_events(&mut ctx);
+        assert!(ctx.pending_events.is_empty(), "load events must not repeat");
     }
 
     #[tokio::test(flavor = "current_thread")]

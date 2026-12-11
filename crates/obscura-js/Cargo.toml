@@ -18,6 +18,8 @@ render = ["dep:obscura-render", "obscura-render/paint"]
 # Embed Noto CJK SC/TC fallback faces in the render layer. Weakly depends on
 # the render layer: cjk alone is a no-op until render enables obscura-render.
 cjk = ["obscura-render?/cjk"]
+# Experimental WebGL1; runtime activation also requires OBSCURA_WEBGL_ENABLE=1.
+native-webgl = ["render", "dep:obscura-webgl"]
 
 [build-dependencies]
 deno_core = "0.412"
@@ -70,3 +72,6 @@ sec1 = { version = "0.8", default-features = false, features = ["der"] }
 # CSPRNG for getRandomValues / randomUUID (replaces Math.random).
 getrandom = "0.2"
 obscura-render = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+obscura-webgl = { path = "../obscura-webgl", optional = true }

@@ -10,6 +10,7 @@ default = []
 stealth = ["obscura-net/stealth", "obscura-js/stealth"]
 render = ["obscura-js/render", "dep:image"]
 cjk = ["obscura-js/cjk"]
+native-webgl = ["render", "obscura-js/native-webgl"]
 
 [dependencies]
 obscura-dom = { workspace = true }
