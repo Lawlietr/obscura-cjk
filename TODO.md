@@ -132,8 +132,11 @@ Obscura CJK fork (`Lawlietr/obscura-cjk`) 待辦追蹤。
 > 建議順序 C → E → F 決策 → G。F、G 獨立；
 > SVG 鏈有依賴 C → E。
 
-- [ ] **（C）SVG factory 方法（最小層）**：`createSVGRect` 等，解鎖
+- [x] **（C）SVG factory 方法（最小層）**：`createSVGRect` 等，解鎖
       Leaflet 功能偵測。細節：[design/svg-dom-api.md](design/svg-dom-api.md)
+      （2026-12-13 完成，commit 54cf66f4：SVGSVGElement 補 6 個 create*
+      factory 與 SVG 1.1 value 物件；Leaflet 1.9.4 E2E 驗 `Browser.svg=true`
+      且向量層渲染出 path。）
 - [ ] **（E）SVG animated transform + `getPointAtLength` 等**。依賴 C。
       `getTotalLength` 已隨 upstream PR h4ckf0r0day/obscura#1204 上線
       （fork `crates/obscura-js/src/svg_geometry.rs`，`docs/SVG-geometry.md`）；
