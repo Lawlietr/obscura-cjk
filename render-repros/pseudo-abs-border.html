@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>pseudo absolute border + var() radial-gradient dots</title>
+<style>
+  :root {
+    --dot: #e1d8c3;
+    --margin-rule: rgba(181, 67, 44, 0.28);
+  }
+  body {
+    margin: 0;
+    background-color: #efe8d8;
+    background-image: radial-gradient(var(--dot) 1px, transparent 1.4px);
+    background-size: 22px 22px;
+    font: 16px/1.5 sans-serif;
+  }
+  .intro {
+    position: relative;
+    margin: 40px;
+    padding: 20px 20px 20px 43px;
+    background: #ffffff;
+    border: 1px solid #cccccc;
+  }
+  /* Chrome shrink-to-fit: `left` alone plus auto width leaves a zero content
+     width, so the 2px left border is the whole painted box. */
+  .intro::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 32px;
+    border-left: 2px solid var(--margin-rule);
+  }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  p { margin: 0; }
+</style>
+</head>
+<body>
+  <section class="intro">
+    <h1>Margin rule and plot-grid dots</h1>
+    <p>Both layers come from var() tokens and must paint.</p>
+  </section>
+</body>
+</html>

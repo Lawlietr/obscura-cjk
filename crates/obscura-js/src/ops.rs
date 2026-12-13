@@ -11778,16 +11778,31 @@ fn op_computed_style(
         return String::new();
     };
     if matches!(pseudo.as_str(), ":before" | "::before" | ":after" | "::after") {
-        let Some((content, display)) =
-            prepared.computed_pseudo_content(nid, pseudo.ends_with("before"))
-        else {
+        let before = pseudo.ends_with("before");
+        let Some((content, display)) = prepared.computed_pseudo_content(nid, before) else {
             return String::new();
         };
-        let content = content.map_or_else(
-            || "none".to_string(),
-            |value| serde_json::to_string(value).unwrap_or_else(|_| "none".to_string()),
+        let mut object = serde_json::Map::new();
+        // Answer with the whole generated-box snapshot: reporting `content` and
+        // `display` alone left every other property to the shim defaults table,
+        // which reads `0px` for a border the cascade did set on the pseudo.
+        if let Some(snapshot) = prepared.computed_pseudo_style(nid, before) {
+            for (name, value) in snapshot {
+                object.insert(name.to_string(), serde_json::Value::String(value));
+            }
+        }
+        object.insert(
+            "display".to_string(),
+            serde_json::Value::String(display.to_string()),
         );
-        return serde_json::json!([true, { "content": content, "display": display }]).to_string();
+        object.insert(
+            "content".to_string(),
+            serde_json::Value::String(content.map_or_else(
+                || "none".to_string(),
+                |value| serde_json::to_string(value).unwrap_or_else(|_| "none".to_string()),
+            )),
+        );
+        return serde_json::json!([true, object]).to_string();
     }
     if pseudo.is_empty() && obscura_render::dom::NonGeometricStyleCache::supports(&property) {
         if let Some(snapshot) = prepared.computed_non_geometric_style(nid) {

@@ -2597,6 +2597,56 @@ impl PreparedRender {
         ))
     }
 
+    /// Computed snapshot of a generated `::before`/`::after` box, minus the
+    /// `content` entry the caller encodes.
+    ///
+    /// A pseudo read used to answer with `content` and `display` only, so every
+    /// other property fell through to the JS shim defaults table and reported
+    /// `0px` for a border the cascade had already set on the pseudo style.
+    pub fn computed_pseudo_style(
+        &self,
+        id: obscura_dom::tree::NodeId,
+        before: bool,
+    ) -> Option<HashMap<&'static str, String>> {
+        let style = self.layout.styles.get(&id)?;
+        let pseudo = if before {
+            style.before_pseudo.as_deref()?
+        } else {
+            style.after_pseudo.as_deref()?
+        };
+        let mut out = non_geometric_computed_style(pseudo);
+        let current_color = pseudo.color.unwrap_or([0, 0, 0, 255]);
+        for (name, value) in [
+            ("border-top-width", pseudo.border.top),
+            ("border-right-width", pseudo.border.right),
+            ("border-bottom-width", pseudo.border.bottom),
+            ("border-left-width", pseudo.border.left),
+        ] {
+            out.insert(name, css_px(value));
+        }
+        for (name, color) in [
+            ("border-top-color", pseudo.border_model.colors.top),
+            ("border-right-color", pseudo.border_model.colors.right),
+            ("border-bottom-color", pseudo.border_model.colors.bottom),
+            ("border-left-color", pseudo.border_model.colors.left),
+        ] {
+            out.insert(
+                name,
+                css_color(color.or(pseudo.border_color).unwrap_or(current_color)),
+            );
+        }
+        let line_styles = effective_border_styles(pseudo);
+        for (name, line_style) in [
+            ("border-top-style", line_styles.top),
+            ("border-right-style", line_styles.right),
+            ("border-bottom-style", line_styles.bottom),
+            ("border-left-style", line_styles.left),
+        ] {
+            out.insert(name, line_style.css_name().to_string());
+        }
+        Some(out)
+    }
+
     /// Cascaded custom properties exposed by CSSOM alongside the compact
     /// fixed-property snapshot above. These maps are shared across unchanged
     /// inherited subtrees by `DomLayout`, so reading one does not require a
@@ -2904,8 +2954,183 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         }
         .to_string(),
     );
+    out.insert("background-image", computed_background_image(style));
+    out.insert("background-size", computed_background_size(style));
     out.insert("color", css_color(style.color.unwrap_or([0, 0, 0, 255])));
     out
+}
+
+/// Computed `background-image`: the authored `url(...)` when a layer names an
+/// image, otherwise a re-serialization of the parsed gradient layers.
+///
+/// The renderer keeps parsed layers rather than the authored text, so this is
+/// not byte-identical to Chromium's serialization. Naming the gradient is the
+/// point: the property was missing from the snapshot, so an agent reading
+/// computed style could not tell an unpainted gradient from an unexposed one.
+fn computed_background_image(style: &crate::LayoutStyle) -> String {
+    if let Some(url) = &style.background_image {
+        return format!("url(\"{url}\")");
+    }
+    if !style.background_gradient_layers.is_empty() {
+        return style
+            .background_gradient_layers
+            .iter()
+            .zip(style.background_gradient_layer_radial_geometries.iter())
+            .map(|(layer, geometry)| match layer {
+                crate::BackgroundGradientLayer::Linear {
+                    angle,
+                    stops,
+                    stop_positions,
+                    repeating,
+                } => {
+                    let authored = (stop_positions.len() == stops.len())
+                        .then_some(stop_positions.as_slice());
+                    linear_gradient_css(*angle, stops, authored, *repeating)
+                }
+                crate::BackgroundGradientLayer::Radial { center, stops } => {
+                    radial_gradient_css(*geometry, *center, stops)
+                }
+                crate::BackgroundGradientLayer::Conic {
+                    angle,
+                    center,
+                    stops,
+                } => conic_gradient_css(*angle, *center, stops),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    if let Some((angle, stops)) = &style.background_gradient {
+        return linear_gradient_css(*angle, stops, None, false);
+    }
+    if let Some((center, stops)) = &style.background_radial_gradient {
+        return radial_gradient_css(style.background_radial_gradient_geometry, *center, stops);
+    }
+    if let Some((angle, center, stops)) = &style.background_conic_gradient {
+        return conic_gradient_css(*angle, *center, stops);
+    }
+    "none".to_string()
+}
+
+/// Computed `background-size`: the authored text when the cascade kept it,
+/// otherwise the resolved pair, otherwise `auto`.
+fn computed_background_size(style: &crate::LayoutStyle) -> String {
+    if let Some(expression) = &style.background_size_expression {
+        return expression.clone();
+    }
+    if let Some((width, height)) = style.background_size {
+        return format!("{} {}", css_px(width), css_px(height));
+    }
+    match style.background_size_fit {
+        Some(crate::ObjectFit::Contain) => "contain".to_string(),
+        Some(crate::ObjectFit::Cover) => "cover".to_string(),
+        Some(crate::ObjectFit::ScaleDown) => "scale-down".to_string(),
+        Some(crate::ObjectFit::None) => "none".to_string(),
+        Some(crate::ObjectFit::Fill) | None => "auto".to_string(),
+    }
+}
+
+fn linear_gradient_css(
+    angle: f32,
+    stops: &[([u8; 4], Option<f32>)],
+    authored: Option<&[Option<String>]>,
+    repeating: bool,
+) -> String {
+    format!(
+        "{}({}deg, {})",
+        if repeating {
+            "repeating-linear-gradient"
+        } else {
+            "linear-gradient"
+        },
+        angle,
+        serialize_gradient_stops(stops, authored)
+    )
+}
+
+fn radial_gradient_css(
+    geometry: Option<crate::RadialGradientGeometry>,
+    center: (f32, f32),
+    stops: &[([u8; 4], Option<f32>)],
+) -> String {
+    let mut prefix = String::new();
+    if let Some(geometry) = geometry {
+        prefix.push_str(match geometry.shape {
+            crate::RadialGradientShape::Circle => "circle",
+            crate::RadialGradientShape::Ellipse => "ellipse",
+        });
+        match geometry.size {
+            crate::RadialGradientSize::ClosestSide => prefix.push_str(" closest-side"),
+            crate::RadialGradientSize::ClosestCorner => prefix.push_str(" closest-corner"),
+            crate::RadialGradientSize::FarthestSide => prefix.push_str(" farthest-side"),
+            crate::RadialGradientSize::FarthestCorner => prefix.push_str(" farthest-corner"),
+            crate::RadialGradientSize::Explicit(_, _) => {}
+        }
+    }
+    let position = gradient_position_css(center);
+    if !prefix.is_empty() && !position.is_empty() {
+        prefix.push(' ');
+    }
+    prefix.push_str(&position);
+    let stops = serialize_gradient_stops(stops, None);
+    // The ending shape and the stop list are comma separated, and both are
+    // optional, so an empty prefix must not leave a dangling separator.
+    if prefix.is_empty() {
+        format!("radial-gradient({stops})")
+    } else {
+        format!("radial-gradient({prefix}, {stops})")
+    }
+}
+
+fn conic_gradient_css(
+    angle: f32,
+    center: (f32, f32),
+    stops: &[([u8; 4], Option<f32>)],
+) -> String {
+    let position = gradient_position_css(center);
+    let stops = serialize_gradient_stops(stops, None);
+    if position.is_empty() {
+        format!("conic-gradient(from {angle}deg, {stops})")
+    } else {
+        format!("conic-gradient(from {angle}deg {position}, {stops})")
+    }
+}
+
+/// `at <x>% <y%>` for a non-centered gradient, empty for the default center.
+fn gradient_position_css(center: (f32, f32)) -> String {
+    if center.0 == 0.5 && center.1 == 0.5 {
+        return String::new();
+    }
+    format!(
+        "at {}% {}%",
+        css_percent(center.0),
+        css_percent(center.1)
+    )
+}
+
+fn css_percent(fraction: f32) -> String {
+    // Two decimals, trailing zeros dropped: `25`, `33.33`, `0`.
+    format!("{}", (fraction * 10000.0).round() / 100.0)
+}
+
+fn serialize_gradient_stops(
+    stops: &[([u8; 4], Option<f32>)],
+    authored: Option<&[Option<String>]>,
+) -> String {
+    stops
+        .iter()
+        .enumerate()
+        .map(|(index, (color, position))| {
+            let text = authored.and_then(|positions| positions.get(index).cloned().flatten());
+            match text {
+                Some(value) => format!("{} {}", css_color(*color), value),
+                None => match position {
+                    Some(value) => format!("{} {}%", css_color(*color), css_percent(*value)),
+                    None => css_color(*color),
+                },
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(crate) fn computed_visibility(style: &crate::LayoutStyle) -> &'static str {
@@ -10074,12 +10299,29 @@ fn paint_positioned_pseudo(
         .filter(|content| !content.is_empty())
         .and_then(|content| text_engine.push_generated_text(content, style));
     let generated_intrinsic = generated_item.map(|item| text_engine.measure(item, None));
+    // Chrome shrink-to-fit: an absolutely positioned box with one horizontal
+    // inset and `width: auto` keeps its content width, so an empty
+    // `content: ""` pseudo still owns a border and padding box. Stopping at the
+    // missing inset pair instead dropped the box before `paint_css_border`,
+    // which is why a `::before` margin rule painted nothing.
+    let shrink_width = style.padding.left
+        + style.padding.right
+        + style.border.left
+        + style.border.right
+        + generated_intrinsic.map_or(0.0, |size| size.0);
+    let shrink_height = style.padding.top
+        + style.padding.bottom
+        + style.border.top
+        + style.border.bottom
+        + generated_intrinsic.map_or(0.0, |size| size.1);
     let width = resolve(style.width, containing_block.width)
         .or_else(|| Some(containing_block.width - left? - right?))
-        .or_else(|| generated_intrinsic.map(|size| size.0));
+        .or_else(|| generated_intrinsic.map(|size| size.0))
+        .or(Some(shrink_width));
     let height = resolve(style.height, containing_block.height)
         .or_else(|| Some(containing_block.height - top? - bottom?))
-        .or_else(|| generated_intrinsic.map(|size| size.1));
+        .or_else(|| generated_intrinsic.map(|size| size.1))
+        .or(Some(shrink_height));
     let (Some(width), Some(height)) = (width, height) else {
         return;
     };
@@ -16058,6 +16300,79 @@ mod tests {
             interior.red() > 245 && interior.green() > 245 && interior.blue() > 245,
             "the border must not consume the content box: {interior:?}"
         );
+    }
+
+    /// Computed `background-image`/`background-size` and the generated-box
+    /// border longhands. All four were absent from the snapshot, so computed
+    /// style read `""`/`0px` for layers that do paint.
+    #[test]
+    fn computed_style_reports_gradient_layers_and_pseudo_border() {
+        let tree = parse_html(
+            r##"<html><body style="margin:0">
+              <style>
+                :root { --dot: #e1d8c3 }
+                #dots { background-image: radial-gradient(var(--dot) 1px, transparent 1.4px);
+                        background-size: 22px 22px }
+                #plain { background-image: none }
+                #rule { position: relative }
+                #rule::before { content: ""; position: absolute; top: 0; bottom: 0; left: 10px;
+                                border-left: 2px solid rgb(181, 67, 44) }
+              </style>
+              <div id="dots" style="width:60px;height:60px"></div>
+              <div id="plain" style="width:60px;height:60px"></div>
+              <div id="rule" style="width:60px;height:60px"></div>
+            </body></html>"##,
+        );
+        let mut cache = RenderResourceCache::default();
+        let prepared = prepare_dom(&tree, (120.0, 120.0), None, &mut cache).unwrap();
+        let dots = prepared
+            .computed_style(tree.get_element_by_id("dots").unwrap())
+            .unwrap();
+        assert_eq!(
+            dots["background-image"],
+            "radial-gradient(ellipse farthest-corner, rgb(225, 216, 195), rgba(0, 0, 0, 0))",
+            "the var() token must be substituted and the ending shape comma separated"
+        );
+        assert_eq!(dots["background-size"], "22px 22px");
+        let plain = prepared
+            .computed_style(tree.get_element_by_id("plain").unwrap())
+            .unwrap();
+        assert_eq!(plain["background-image"], "none");
+        assert_eq!(plain["background-size"], "auto");
+        let rule = tree.get_element_by_id("rule").unwrap();
+        let pseudo = prepared.computed_pseudo_style(rule, true).expect("pseudo style");
+        assert_eq!(pseudo["border-left-width"], "2px");
+        assert_eq!(pseudo["border-left-style"], "solid");
+        assert_eq!(pseudo["border-left-color"], "rgb(181, 67, 44)");
+        assert_eq!(pseudo["position"], "absolute");
+    }
+
+    /// Chrome shrink-to-fit for an absolutely positioned pseudo: `left` alone
+    /// with `width: auto` and empty `content` leaves a zero content width, so
+    /// the border box is the whole painted area. The missing-inset bail-out
+    /// used to drop the box before `paint_css_border`.
+    #[test]
+    fn absolutely_positioned_empty_pseudo_paints_its_border() {
+        let tree = parse_html(
+            r##"<html><body style="margin:0;background:white">
+              <style>
+                #host { position:relative; width:100px; height:60px }
+                #host::before { content:""; position:absolute; top:0; bottom:0; left:20px;
+                                border-left:3px solid red }
+              </style>
+              <div id="host"></div>
+            </body></html>"##,
+        );
+        let png = screenshot_png(&tree, (140.0, 80.0), None).expect("png");
+        let pixmap = tiny_skia::Pixmap::decode_png(&png).unwrap();
+        let is_red = |x: u32, y: u32| {
+            let pixel = pixmap.pixel(x, y).unwrap();
+            pixel.red() > 200 && pixel.green() < 60 && pixel.blue() < 60
+        };
+        for y in [4, 30, 56] {
+            assert!(is_red(21, y), "the 3px margin rule must paint at y={y}");
+        }
+        assert!(!is_red(30, 30), "only the left border paints, not a filled box");
     }
 
     #[test]

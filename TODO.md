@@ -114,6 +114,20 @@ Obscura CJK fork (`Lawlietr/obscura-cjk`) 待辦追蹤。
       走 raster fallback，或改提供 TTF CJK face。
 - [ ] 加一個 CJK 的 PDF fixture（`render-repros/cjk/`）驗證可選取文字。
 
+### 候選｜上游 PR：pseudo 邊線繪製 + gradient computed style（2026-12-14）
+
+> fork 已修，隨 v0.5.2-cjk 發布。上游兩處都是通用缺陷，無 site 特例：
+> 1. `paint_positioned_pseudo` 在 inset 不成對時解析不出寬高，絕對定位、
+>    `content: ""`、只給 `left` 的 pseudo 在 `paint_css_border` 前被丟棄；
+>    Chrome 的 shrink-to-fit 會保留 border/padding box。
+> 2. computed snapshot 缺 `background-image`/`background-size`；pseudo 讀取
+>    只回 `content`/`display`，其他屬性掉到 JS shim 的 defaults 表，
+>    於是畫得出來的圖層在 computed style 上讀成 `""` 與 `0px`。
+
+- [ ] 使用者指示（2026-12-14）：發布後觀察一兩天，確定無 bug 再考慮發 PR。
+- [ ] 發 PR 前須先向上游開 issue（CONTRIBUTING 要求 linked issue）。
+- [ ] PR 分支由 upstream/main 重放補丁，不直接搬 fork commit。
+
 ### 低優先級（可選）｜React hydration 靜默未完成（2026-09-22）
 
 > 下游專案採兩階段策略：Obscura 負責截圖 + 只讀 DOM 探測，點擊類驗證
