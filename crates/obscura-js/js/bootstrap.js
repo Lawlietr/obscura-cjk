@@ -15632,6 +15632,129 @@ class SVGTextElement extends SVGTextPositioningElement {}
 class SVGTSpanElement extends SVGTextPositioningElement {}
 class SVGTextPathElement extends SVGTextContentElement {}
 class SVGSVGElement extends SVGGraphicsElement {}
+// SVG 1.1 value objects returned by the SVGSVGElement create* factories.
+// Plain SVG 1.1 semantics: SVGRect/Point/Number/Angle hold plain numbers,
+// SVGMatrix is a 2x3 affine matrix (a b c d e f), SVGTransform wraps a matrix
+// plus a type tag. They exist so feature probes such as Leaflet's Browser.svg
+// (which tests createElementNS(...,'svg').createSVGRect) pass and so simple
+// scripts can build and inspect these values. Not animated: baseVal/animVal
+// and SMIL-driven updates are out of scope here.
+class SVGNumber {
+  constructor(value) { this.value = value === undefined ? 0 : +value; }
+}
+class SVGAngle {
+  constructor(value) { this.value = value === undefined ? 0 : +value; this.unitType = 0; }
+}
+SVGAngle.prototype.SVG_ANGLETYPE_UNSPECIFIED = 0;
+SVGAngle.prototype.SVG_ANGLETYPE_DEGREES = 1;
+SVGAngle.prototype.SVG_ANGLETYPE_RADIANS = 2;
+SVGAngle.prototype.SVG_ANGLETYPE_GRADS = 3;
+class SVGPoint {
+  constructor(x, y) { this.x = x === undefined ? 0 : +x; this.y = y === undefined ? 0 : +y; }
+  matrixTransform(matrix) {
+    const m = matrix || new SVGMatrix();
+    return new SVGPoint(m.a * this.x + m.c * this.y + m.e, m.b * this.x + m.d * this.y + m.f);
+  }
+}
+class SVGRect {
+  constructor(x, y, width, height) {
+    this.x = x === undefined ? 0 : +x;
+    this.y = y === undefined ? 0 : +y;
+    this.width = width === undefined ? 0 : +width;
+    this.height = height === undefined ? 0 : +height;
+  }
+}
+class SVGMatrix {
+  constructor(a, b, c, d, e, f) {
+    this.a = a === undefined ? 1 : +a;
+    this.b = b === undefined ? 0 : +b;
+    this.c = c === undefined ? 0 : +c;
+    this.d = d === undefined ? 1 : +d;
+    this.e = e === undefined ? 0 : +e;
+    this.f = f === undefined ? 0 : +f;
+  }
+  multiply(m2) {
+    const m = m2 || new SVGMatrix();
+    return new SVGMatrix(
+      this.a * m.a + this.c * m.b,
+      this.b * m.a + this.d * m.b,
+      this.a * m.c + this.c * m.d,
+      this.b * m.c + this.d * m.d,
+      this.a * m.e + this.c * m.f + this.e,
+      this.b * m.e + this.d * m.f + this.f);
+  }
+  translate(xx, yy) {
+    return new SVGMatrix(this.a, this.b, this.c, this.d,
+      this.a * (xx || 0) + this.c * (yy || 0) + this.e,
+      this.b * (xx || 0) + this.d * (yy || 0) + this.f);
+  }
+  scale(sx, sy) {
+    if (sy === undefined) sy = sx;
+    return new SVGMatrix(this.a * sx, this.b * sx, this.c * sy, this.d * sy, this.e, this.f);
+  }
+  scaleNonUniform(sx, sy) { return this.scale(sx, sy === undefined ? sx : sy); }
+  rotate(angle) {
+    const rad = (angle || 0) * Math.PI / 180;
+    const cos = Math.cos(rad), sin = Math.sin(rad);
+    return new SVGMatrix(
+      this.a * cos + this.c * sin,
+      this.b * cos + this.d * sin,
+      this.c * cos - this.a * sin,
+      this.d * cos - this.b * sin,
+      this.e, this.f);
+  }
+  rotateFromVector(x, y) {
+    const angle = Math.atan2(y || 0, x || 0) * 180 / Math.PI;
+    const scale = Math.sqrt((x || 0) * (x || 0) + (y || 0) * (y || 0));
+    return this.scale(scale).rotate(angle);
+  }
+  flipX() { return this.scale(-1, 1); }
+  flipY() { return this.scale(1, -1); }
+  inverse() {
+    const det = this.a * this.d - this.b * this.c;
+    if (!det) return new SVGMatrix();
+    return new SVGMatrix(
+      this.d / det, -this.b / det, -this.c / det, this.a / det,
+      (this.c * this.f - this.d * this.e) / det,
+      (this.b * this.e - this.a * this.f) / det);
+  }
+}
+class SVGTransform {
+  constructor(type) {
+    this.type = type === undefined ? 0 : type;
+    this._matrix = new SVGMatrix();
+  }
+  get matrix() { return this._matrix; }
+  set(angle) { this.type = 5; this._matrix = new SVGMatrix().rotate(angle); }
+  setFromMatrix(matrix) { this.type = 1; this._matrix = matrix || new SVGMatrix(); }
+}
+SVGTransform.prototype.SVG_TRANSFORM_UNKNOWN = 0;
+SVGTransform.prototype.SVG_TRANSFORM_MATRIX = 1;
+SVGTransform.prototype.SVG_TRANSFORM_TRANSLATE = 2;
+SVGTransform.prototype.SVG_TRANSFORM_SCALE = 3;
+SVGTransform.prototype.SVG_TRANSFORM_SCALE_NON_UNIFORM = 4;
+SVGTransform.prototype.SVG_TRANSFORM_ROTATE = 5;
+SVGTransform.prototype.SVG_TRANSFORM_SKEW_X = 6;
+SVGTransform.prototype.SVG_TRANSFORM_SKEW_Y = 7;
+globalThis.SVGNumber = SVGNumber;
+globalThis.SVGAngle = SVGAngle;
+globalThis.SVGPoint = SVGPoint;
+globalThis.SVGRect = SVGRect;
+globalThis.SVGMatrix = SVGMatrix;
+globalThis.SVGTransform = SVGTransform;
+// SVG 1.1 factory methods, defined on SVGSVGElement only (the svg root element).
+SVGSVGElement.prototype.createSVGRect = function () { return new SVGRect(); };
+SVGSVGElement.prototype.createSVGPoint = function () { return new SVGPoint(); };
+SVGSVGElement.prototype.createSVGNumber = function () { return new SVGNumber(); };
+SVGSVGElement.prototype.createSVGAngle = function () { return new SVGAngle(); };
+SVGSVGElement.prototype.createSVGMatrix = function () { return new SVGMatrix(); };
+SVGSVGElement.prototype.createSVGTransform = function () { return new SVGTransform(); };
+_markNative(SVGSVGElement.prototype.createSVGRect);
+_markNative(SVGSVGElement.prototype.createSVGPoint);
+_markNative(SVGSVGElement.prototype.createSVGNumber);
+_markNative(SVGSVGElement.prototype.createSVGAngle);
+_markNative(SVGSVGElement.prototype.createSVGMatrix);
+_markNative(SVGSVGElement.prototype.createSVGTransform);
 class SVGGElement extends SVGGraphicsElement {}
 class SVGDefsElement extends SVGGraphicsElement {}
 class SVGSymbolElement extends SVGGraphicsElement {}
